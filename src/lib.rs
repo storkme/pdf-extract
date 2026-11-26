@@ -1257,10 +1257,57 @@ struct TextState<'a>
 
 // XXX: We'd ideally implement this without having to copy the uncompressed data
 fn get_contents(contents: &Stream) -> Vec<u8> {
-    if contents.filters().is_ok() {
+    let data = if contents.filters().is_ok() {
         contents.decompressed_content().unwrap_or_else(|_|contents.content.clone())
     } else {
         contents.content.clone()
+    };
+    charge_bytes(data.len()); // FORK P6
+    data
+}
+
+// FORK P6: a budget on one page's work, so that a page whose forms draw each
+// other again and again, or whose streams are decoded again and again, ends.
+// The units left are kept on the reading's thread, where the code that reads
+// fonts and colour spaces, which is not handed the Processor, can charge them
+// too; `None` where no budget is set, which charges nothing.
+thread_local! {
+    static WORK_LEFT: std::cell::Cell<Option<u64>> = std::cell::Cell::new(None);
+}
+
+// FORK P6: charge `units` to the page being read. Past its budget, the
+// reading panics with a fixed message, and the caller's catch ends the page.
+fn charge_work(units: u64) {
+    WORK_LEFT.with(|left| {
+        if let Some(n) = left.get() {
+            if units > n {
+                left.set(Some(0));
+                panic!("pdf-extract: the page's work budget is spent");
+            }
+            left.set(Some(n - units));
+        }
+    })
+}
+
+// FORK P6: one unit for each 64 bytes, or part of 64, of a stream decoded.
+fn charge_bytes(len: usize) {
+    charge_work((len as u64).div_ceil(64));
+}
+
+// FORK P6: a page's budget, set for as long as this lives; dropped, by a
+// return or by a panic unwinding past it, no budget is set.
+struct WorkBudget;
+
+impl WorkBudget {
+    fn set(units: u64) -> WorkBudget {
+        WORK_LEFT.with(|left| left.set(Some(units)));
+        WorkBudget
+    }
+}
+
+impl Drop for WorkBudget {
+    fn drop(&mut self) {
+        WORK_LEFT.with(|left| left.set(None));
     }
 }
 
@@ -1614,6 +1661,7 @@ impl<'a> Processor<'a> {
         dlog!("MediaBox {:?}", media_box);
         for operation in &content.operations {
             //dlog!("op: {:?}", operation);
+            charge_work(1); // FORK P6: one unit for each operator read
 
             match operation.operator.as_ref() {
                 "BT" => {
@@ -2431,7 +2479,14 @@ pub fn output_doc_page(doc: &Document, output: &mut dyn OutputDev, page_num: u32
 }
 
 /// FORK P4: one page by its object id, so a caller walks the page tree once
-pub fn output_doc_page_id(doc: &Document, output: &mut dyn OutputDev, page_num: u32, object_id: ObjectId) -> Result<(), OutputError> {
+///
+/// FORK P6: with a budget on the page's work, `budget` units: one for each
+/// operator read, and one for each 64 bytes of each stream decoded while the
+/// page is read (its content, a form's, a font's file and map, a colour
+/// space's profile). Past it, the reading panics, and a caller that catches
+/// the panic loses the page alone.
+pub fn output_doc_page_id(doc: &Document, output: &mut dyn OutputDev, page_num: u32, object_id: ObjectId, budget: u64) -> Result<(), OutputError> {
+    let _budget = WorkBudget::set(budget); // FORK P6
     let empty_resources = Dictionary::new();
     let mut p = Processor::new();
     output_doc_inner(page_num, object_id, doc, &mut p, output, &empty_resources)?;
@@ -2455,7 +2510,9 @@ fn output_doc_inner<'a>(page_num: u32, object_id: ObjectId, doc: &'a Document, p
     let art_box = get::<Option<Vec<f64>>>(&doc, page_dict, b"ArtBox")
         .map(|x| (x[0], x[1], x[2], x[3]));
     output.begin_page(page_num, &media_box, art_box)?;
-    p.process_stream(&doc, doc.get_page_content(object_id), resources, &media_box, output, page_num)?;
+    let content = doc.get_page_content(object_id);
+    charge_bytes(content.len()); // FORK P6
+    p.process_stream(&doc, content, resources, &media_box, output, page_num)?;
     output.end_page()?;
     Ok(())
 }
