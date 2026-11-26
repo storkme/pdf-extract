@@ -1,4 +1,25 @@
 ## pdf-extract
+
+## This fork
+
+The `wfb` branch is upstream 0.12.1 with a few small fixes for reading
+files from strangers: a file built to crash the reader, or to keep it
+running without end, should cost a page or a file and not the process.
+`master` is upstream's, untouched.
+
+| change | what it is for |
+|---|---|
+| `Do` draws only form XObjects | an image's pixel data was parsed as page content: a lost page, or text no viewer shows (upstream issue 153; the image half of upstream pull request 161) |
+| `Do` nests forms at most 32 deep | a form that draws itself overflowed the stack and aborted the process |
+| `get_inherited` climbs at most 64 parents | a looping `/Parent` chain never ended |
+| `output_doc_page_id` | one page by its object id, so a caller that reads page by page walks the page tree once |
+| a `/ToUnicode` CMap that cannot be parsed is no map | one malformed CMap panicked every page that used the font |
+| lopdf 0.47 | an object stream whose `/Length` points into itself overflowed the stack at load |
+
+Each commit's message says what input caused what fault. The changes are
+under the same terms as upstream's code (MIT, as its `Cargo.toml` says),
+and any of them may be taken upstream.
+
 [![Build Status](https://github.com/jrmuizel/pdf-extract/actions/workflows/rust.yml/badge.svg)](https://github.com/jrmuizel/pdf-extract/actions)
 [![crates.io](https://img.shields.io/crates/v/pdf-extract.svg)](https://crates.io/crates/pdf-extract)
 [![Documentation](https://docs.rs/pdf-extract/badge.svg)](https://docs.rs/pdf-extract)
