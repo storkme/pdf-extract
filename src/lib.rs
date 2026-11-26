@@ -9,8 +9,6 @@ use lopdf::encryption::DecryptionError;
 use std::fmt::{Debug, Formatter};
 extern crate encoding_rs;
 extern crate euclid;
-extern crate adobe_cmap_parser;
-extern crate type1_encoding_parser;
 extern crate unicode_normalization;
 use euclid::vec2;
 use unicode_normalization::UnicodeNormalization;
@@ -28,6 +26,8 @@ mod core_fonts;
 mod glyphnames;
 mod zapfglyphnames;
 mod encodings;
+mod adobe_cmap_parser; // FORK P8
+mod type1_encoding_parser; // FORK P8
 
 pub struct Space;
 pub type Transform = Transform2D<f64, Space, Space>;
@@ -1308,6 +1308,52 @@ impl WorkBudget {
 impl Drop for WorkBudget {
     fn drop(&mut self) {
         WORK_LEFT.with(|left| left.set(None));
+    }
+}
+
+// FORK P8: how deep the two font parsers' grammars may nest. A literal
+// string within a string, an array or a dictionary within another, or a
+// procedure within another, each recurses on the parser's thread, so that
+// deep enough nesting overflowed its stack: an abort, which no caller can
+// catch, and every page of the file lost with it.
+const MAX_NESTING: u32 = 64;
+
+thread_local! {
+    static NESTING: std::cell::Cell<u32> = std::cell::Cell::new(0);
+}
+
+// FORK P8: pom's `call`, with its nesting bounded: the copies of the CMap
+// and the Type1 parser take it in place of pom's. Every recursion in their
+// grammars goes through `call`, as a grammar function that built its own
+// parser again directly would never finish building it, so at most
+// MAX_NESTING levels of either grammar are under way at once. One more
+// fails as bytes the grammar does not match do, and the parser does with
+// that what it does with any such bytes.
+fn bounded_call<'a, O, F>(parser_factory: F) -> pom::parser::Parser<'a, u8, O>
+    where O: 'static,
+          F: Fn() -> pom::parser::Parser<'a, u8, O> + 'a
+{
+    pom::parser::Parser::new(move |input: &mut dyn pom::Input<u8>| {
+        let depth = NESTING.with(|n| n.get());
+        if depth >= MAX_NESTING {
+            return Err(pom::Error::Custom {
+                message: "nested too deep".to_string(),
+                position: input.position(),
+                inner: None,
+            });
+        }
+        NESTING.with(|n| n.set(depth + 1));
+        let _left = Unnest;
+        parser_factory().parse(input)
+    })
+}
+
+// FORK P8: one level of nesting left, on return or as a panic unwinds.
+struct Unnest;
+
+impl Drop for Unnest {
+    fn drop(&mut self) {
+        NESTING.with(|n| n.set(n.get() - 1));
     }
 }
 

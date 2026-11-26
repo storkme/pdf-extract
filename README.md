@@ -18,6 +18,7 @@ process. `master` is upstream's, untouched.
 | the `postscript` dependency dropped | it was declared and never used, so every build compiled a crate nothing calls |
 | the `'` and `"` text operators | a line drawn with either was missing from its page's text, as in files from Ghostscript's PDF writer (upstream pull request 168, carried as its author wrote it) |
 | `output_doc_page_id` takes a budget on the page's work | a form drawn twice at each level below the bound on nesting, or a stream decoded again at each use, kept one page running far longer than any caller waits; past the budget, one unit an operator and one for each 64 bytes of a stream decoded, the page panics, and a caller that catches it loses that page alone |
+| the CMap and Type1 parsers carried here, their nesting bounded | a font's `/ToUnicode` map, a Type0 font's `/Encoding` or a Type1 font's program nested a few thousand deep overflowed the stack and aborted the process; adobe-cmap-parser and type1-encoding-parser are now modules of this crate, where each level of nesting is counted, and past 64 the parse fails as at bytes it cannot read |
 
 Each commit's message says what input caused what fault. The changes are
 under the same terms as upstream's code (MIT, as its `Cargo.toml` says),
