@@ -172,6 +172,7 @@ fn file() -> Parser<u8,Vec<Value>>
 }
 
 pub fn parse(input: &[u8]) -> Result<Vec<Value>, pom::Error> {
+    crate::charge_parsed(input.len()); // FORK P9
     file().parse(&mut DataInput::new(input))
 }
 

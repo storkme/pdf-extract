@@ -150,6 +150,7 @@ const PDFDocEncoding: &'static [u16] = &[
     0x00fc, 0x00fd, 0x00fe, 0x00ff];
 
 fn pdf_to_utf8(s: &[u8]) -> String {
+    charge_work((s.len() / 64) as u64); // FORK P9: about 12 ns a byte
     if s.len() > 2 && s[0] == 0xfe && s[1] == 0xff {
         return UTF_16BE.decode_without_bom_handling_and_without_replacement(&s[2..]).unwrap().to_string()
     } else {
@@ -209,9 +210,14 @@ impl<'a, T: FromObj<'a>> FromOptObj<'a> for T {
 // on arrays, streams and dicts
 impl<'a, T: FromObj<'a>> FromObj<'a> for Vec<T> {
     fn from_obj(doc: &'a Document, obj: &'a Object) -> Option<Self> {
-        maybe_deref(doc, obj).as_array().map(|x| x.iter()
-            .map(|x| T::from_obj(doc, x).expect("wrong type"))
-            .collect()).ok()
+        maybe_deref(doc, obj).as_array().map(|x| {
+            // FORK P9: an array the file sizes, read: a unit for each 16
+            // items, about 1 µs with a width map's inserts after
+            charge_work((x.len() / 16) as u64);
+            x.iter()
+                .map(|x| T::from_obj(doc, x).expect("wrong type"))
+                .collect()
+        }).ok()
     }
 }
 
@@ -320,6 +326,9 @@ struct PdfType3Font<'a> {
 
 
 fn make_font<'a>(doc: &'a Document, font: &'a Dictionary) -> Rc<dyn PdfFont + 'a> {
+    // FORK P9: a font built costs up to about 100 µs beside what it reads,
+    // a standard font given no widths matching its metrics to its encoding
+    charge_work(100);
     let subtype = get_name_string(doc, font, b"Subtype");
     dlog!("MakeFont({})", subtype);
     if subtype == "Type0" {
@@ -477,6 +486,7 @@ impl<'a> PdfSimpleFont<'a> {
                 let differences = maybe_get_array(doc, encoding, b"Differences");
                 if let Some(differences) = differences {
                     dlog!("Differences");
+                    charge_work((differences.len() / 2) as u64); // FORK P9: a name looked up and mapped, about 0.5 µs
                     let mut code = 0;
                     for o in differences {
                         let o = maybe_deref(doc, o);
@@ -496,6 +506,7 @@ impl<'a> PdfSimpleFont<'a> {
                                             Entry::Vacant(v) => { v.insert(String::from_utf16(&be).unwrap()); }
                                             Entry::Occupied(e) => {
                                                 if e.get() != &String::from_utf16(&be).unwrap() {
+                                                    charge_work((e.get().len() / 256) as u64); // FORK P9: about 4 ns a byte
                                                     let normal_match  = e.get().nfkc().eq(String::from_utf16(&be).unwrap().nfkc());
                                                     if !normal_match {
                                                         warn!("Unicode mismatch {} {} {:?} {:?} {:?}", normal_match, name, e.get(), String::from_utf16(&be), be);
@@ -712,6 +723,7 @@ impl<'a> PdfType3Font<'a> {
                 let differences = maybe_get_array(doc, encoding, b"Differences");
                 if let Some(differences) = differences {
                     dlog!("Differences");
+                    charge_work((differences.len() / 2) as u64); // FORK P9: as a simple font's
                     let mut code = 0;
                     for o in differences {
                         match o {
@@ -809,9 +821,8 @@ impl<'a> PdfFont for PdfSimpleFont<'a> {
         if let Some(width) = width {
             return *width;
         } else {
-            let mut widths = self.widths.iter().collect::<Vec<_>>();
-            widths.sort_by_key(|x| x.0);
-            dlog!("missing width for {} len(widths) = {}, {:?} falling back to missing_width {:?}", id, self.widths.len(), widths, self.font);
+            // FORK P9: the widths no longer listed and sorted, at each missing one, for a log compiled out
+            dlog!("missing width for {} len(widths) = {}, falling back to missing_width {:?}", id, self.widths.len(), self.font);
             return self.missing_width;
         }
     }
@@ -929,6 +940,8 @@ fn get_unicode_map<'a>(doc: &'a Document, font: &'a Dictionary) -> Option<HashMa
             // FORK P5: a ToUnicode CMap the parser cannot read gives no map, not a lost page
             let cmap = match std::panic::catch_unwind(|| adobe_cmap_parser::get_unicode_map(&contents)) {
                 Ok(Ok(cmap)) => cmap,
+                // FORK P9: the page's budget spent reading the map ends the page, as anywhere
+                Err(e) if e.downcast_ref::<&str>() == Some(&WORK_SPENT) => std::panic::resume_unwind(e),
                 _ => return None,
             };
             let mut unicode = HashMap::new();
@@ -1018,6 +1031,7 @@ impl<'a> PdfCIDFont<'a> {
         if let Some(w) = w {
             while i < w.len() {
                 if let &Object::Array(ref wa) = w[i+1] {
+                    charge_work((wa.len() / 16) as u64); // FORK P9: as an array read
                     let cid = w[i].as_i64().expect("id should be num");
                     let mut j = 0;
                     dlog!("wa: {:?} -> {:?}", cid, wa);
@@ -1062,6 +1076,10 @@ impl<'a> PdfFont for PdfCIDFont<'a> {
     }*/
 
     fn next_char(&self, iter: &mut Iter<u8>) -> Option<(CharCode, u8)> {
+        // FORK P9: the scan below looks at each of the CMap's ranges, the
+        // code space's up to four times, at about 0.5 ns a range: a unit
+        // for each 1,024 it may look at
+        charge_work(((4 * self.encoding.codespace.len() + self.encoding.cid.len()) / 1024) as u64);
         let mut c = *iter.next()? as u32;
         let mut code = None;
         'outer: for width in 1..=4 {
@@ -1282,16 +1300,29 @@ fn charge_work(units: u64) {
         if let Some(n) = left.get() {
             if units > n {
                 left.set(Some(0));
-                panic!("pdf-extract: the page's work budget is spent");
+                std::panic::panic_any(WORK_SPENT); // FORK P9
             }
             left.set(Some(n - units));
         }
     })
 }
 
+// FORK P9: the message a page past its budget panics with, as P6 wrote it,
+// and its payload, by which P5 lets it pass.
+const WORK_SPENT: &str = "pdf-extract: the page's work budget is spent";
+
 // FORK P6: one unit for each 64 bytes, or part of 64, of a stream decoded.
 fn charge_bytes(len: usize) {
     charge_work((len as u64).div_ceil(64));
+}
+
+// FORK P9: what the CMap and the Type1 parser cost beside the decoding of
+// what they read: half a unit for each byte they are handed, and eight for
+// each level of nesting they enter (bounded_call), as pom builds the
+// grammar's parser again for each. On a reading's own thread their bytes
+// cost up to about 37 µs a 64 with no nesting, and a level up to 8 µs.
+fn charge_parsed(len: usize) {
+    charge_work((len as u64).div_ceil(2));
 }
 
 // FORK P6: a page's budget, set for as long as this lives; dropped, by a
@@ -1342,6 +1373,7 @@ fn bounded_call<'a, O, F>(parser_factory: F) -> pom::parser::Parser<'a, u8, O>
                 inner: None,
             });
         }
+        charge_work(8); // FORK P9
         NESTING.with(|n| n.set(depth + 1));
         let _left = Unnest;
         parser_factory().parse(input)
@@ -1357,16 +1389,22 @@ impl Drop for Unnest {
     }
 }
 
+// FORK P9: a state copied at each `q` in constant time. Its colour spaces
+// (a profile, a function's samples) and its colours (as many as the
+// operands of the operator that set them) were copied whole, the soft mask
+// too: a profile of a megabyte took 0.3 ms a `q`, and the copies pushed
+// stayed in memory until a `Q`. They are shared now, the soft mask the
+// file's own.
 #[derive(Clone)]
 struct GraphicsState<'a>
 {
     ctm: Transform,
     ts: TextState<'a>,
-    smask: Option<Dictionary>,
-    fill_colorspace: ColorSpace,
-    fill_color: Vec<f64>,
-    stroke_colorspace: ColorSpace,
-    stroke_color: Vec<f64>,
+    smask: Option<&'a Dictionary>,
+    fill_colorspace: Rc<ColorSpace>,
+    fill_color: Rc<Vec<f64>>,
+    stroke_colorspace: Rc<ColorSpace>,
+    stroke_color: Rc<Vec<f64>>,
     line_width: f64,
 }
 
@@ -1382,6 +1420,9 @@ fn show_text(gs: &mut GraphicsState, s: &[u8],
     dlog!("{:?}", s);
     output.begin_word()?;
 
+    // FORK P9: a string shown costs a unit, and one for each 8 of its bytes,
+    // each at most a character, about 0.1 µs
+    charge_work(1 + s.len() as u64 / 8);
     for (c, length) in font.char_codes(s) {
         // 5.3.3 Text Space Details
         let tsm = Transform2D::row_major(ts.horizontal_scaling,
@@ -1408,7 +1449,11 @@ fn show_text(gs: &mut GraphicsState, s: &[u8],
         let is_space = c == 32 && length == 1;
         if is_space { spacing += ts.word_spacing }
 
-        output.output_character(&trm, w0, spacing, ts.font_size, &font.decode_char(c))?;
+        let text = font.decode_char(c);
+        // FORK P9: and one for each 16 bytes of the text a character gives,
+        // which a font's map can make as long as it likes
+        charge_work(text.len() as u64 / 16);
+        output.output_character(&trm, w0, spacing, ts.font_size, &text)?;
         let tj = 0.;
         let ty = 0.;
         let tx = ts.horizontal_scaling * ((w0 - tj/1000.)* ts.font_size + spacing);
@@ -1431,7 +1476,8 @@ pub struct MediaBox {
     pub ury: f64
 }
 
-fn apply_state(doc: &Document, gs: &mut GraphicsState, state: &Dictionary) {
+fn apply_state<'a>(doc: &'a Document, gs: &mut GraphicsState<'a>, state: &'a Dictionary) {
+    charge_work((state.len() / 128) as u64); // FORK P9: up to about 6 ns an entry
     for (k, v) in state.iter() {
         let k : &[u8] = k.as_ref();
         match k {
@@ -1444,7 +1490,7 @@ fn apply_state(doc: &Document, gs: &mut GraphicsState, state: &Dictionary) {
                     }
                 }
                 &Object::Dictionary(ref dict) => {
-                    gs.smask = Some(dict.clone());
+                    gs.smask = Some(dict); // FORK P9
                 }
                 _ => { panic!("unexpected smask type {:?}", v) }
             }}
@@ -1689,10 +1735,10 @@ impl<'a> Processor<'a> {
                 rise: 0.,
                 tm: Transform2D::identity(),
             },
-            fill_color: Vec::new(),
-            fill_colorspace: ColorSpace::DeviceGray,
-            stroke_color: Vec::new(),
-            stroke_colorspace: ColorSpace::DeviceGray,
+            fill_color: Rc::new(Vec::new()), // FORK P9
+            fill_colorspace: Rc::new(ColorSpace::DeviceGray), // FORK P9
+            stroke_color: Rc::new(Vec::new()), // FORK P9
+            stroke_colorspace: Rc::new(ColorSpace::DeviceGray), // FORK P9
             line_width: 1.,
             ctm: Transform2D::identity(),
             smask: None
@@ -1731,23 +1777,23 @@ impl<'a> Processor<'a> {
                 }
                 "CS" => {
                     let name = operation.operands[0].as_name().unwrap();
-                    gs.stroke_colorspace = make_colorspace(doc, name, resources);
+                    gs.stroke_colorspace = Rc::new(make_colorspace(doc, name, resources)); // FORK P9
                 }
                 "cs" => {
                     let name = operation.operands[0].as_name().unwrap();
-                    gs.fill_colorspace = make_colorspace(doc, name, resources);
+                    gs.fill_colorspace = Rc::new(make_colorspace(doc, name, resources)); // FORK P9
                 }
                 "SC" | "SCN" => {
-                    gs.stroke_color = match gs.stroke_colorspace {
+                    gs.stroke_color = Rc::new(match *gs.stroke_colorspace { // FORK P9
                         ColorSpace::Pattern => { dlog!("unhandled pattern color"); Vec::new() }
                         _ => { operation.operands.iter().map(|x| as_num(x)).collect() }
-                    };
+                    });
                 }
                 "sc" | "scn" => {
-                    gs.fill_color = match gs.fill_colorspace {
+                    gs.fill_color = Rc::new(match *gs.fill_colorspace { // FORK P9
                         ColorSpace::Pattern => { dlog!("unhandled pattern color"); Vec::new() }
                         _ => { operation.operands.iter().map(|x| as_num(x)).collect() }
-                    };
+                    });
                 }
                 "G" | "g" | "RG" | "rg" | "K" | "k" => {
                     dlog!("unhandled color operation {:?}", operation);

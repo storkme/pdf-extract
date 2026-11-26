@@ -165,6 +165,7 @@ fn file() -> Parser<u8,Vec<Value>>
 }
 
 pub fn parse(input: &[u8]) -> Result<Vec<Value>, pom::Error> {
+    crate::charge_parsed(input.len()); // FORK P9
     file().parse(&mut DataInput::new(input))
 }
 
@@ -208,6 +209,7 @@ pub fn get_unicode_map(input: &[u8]) -> Result<HashMap<u32, Vec<u8>>, &'static s
                                 &Value::LiteralString(ref start) => {
                                     match start.len() {
                                         4 => {
+                                            crate::charge_work((upper_code as u64 + 1).saturating_sub(lower_code as u64)); // FORK P9: a unit a code
                                             let val = as_code(start);
                                             for c in lower_code..=upper_code {
                                                 let code = val + (c - lower_code);
@@ -215,6 +217,7 @@ pub fn get_unicode_map(input: &[u8]) -> Result<HashMap<u32, Vec<u8>>, &'static s
                                             }
                                         }
                                         2 => {
+                                            crate::charge_work((upper_code as u64 + 1).saturating_sub(lower_code as u64)); // FORK P9: a unit a code
                                             let val: u16 = as_code(start) as u16;
                                             for c in lower_code..=upper_code {
                                                 let code = val + (c - lower_code) as u16;
