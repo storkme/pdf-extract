@@ -2358,14 +2358,20 @@ pub fn extract_text_from_mem_by_pages_encrypted(buffer: &[u8], password: &str) -
 
 
 fn get_inherited<'a, T: FromObj<'a>>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<T> {
+    get_inherited_depth(doc, dict, key, 0)
+}
+
+// FORK P3: bound the climb through /Parent, so a loop of parents ends
+fn get_inherited_depth<'a, T: FromObj<'a>>(doc: &'a Document, dict: &'a Dictionary, key: &[u8], depth: u32) -> Option<T> {
     let o: Option<T> = get(doc, dict, key);
     if let Some(o) = o {
         Some(o)
     } else {
+        if depth >= 64 { return None; }
         let parent = dict.get(b"Parent")
             .and_then(|parent| parent.as_reference())
             .and_then(|id| doc.get_dictionary(id)).ok()?;
-        get_inherited(doc, parent, key)
+        get_inherited_depth(doc, parent, key, depth + 1)
     }
 }
 
