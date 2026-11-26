@@ -926,7 +926,11 @@ fn get_unicode_map<'a>(doc: &'a Document, font: &'a Dictionary) -> Option<HashMa
             let contents = get_contents(stream);
             dlog!("Stream: {}", String::from_utf8(contents.clone()).unwrap());
 
-            let cmap = adobe_cmap_parser::get_unicode_map(&contents).unwrap();
+            // FORK P5: a ToUnicode CMap the parser cannot read gives no map, not a lost page
+            let cmap = match std::panic::catch_unwind(|| adobe_cmap_parser::get_unicode_map(&contents)) {
+                Ok(Ok(cmap)) => cmap,
+                _ => return None,
+            };
             let mut unicode = HashMap::new();
             // "It must use the beginbfchar, endbfchar, beginbfrange, and endbfrange operators to
             // define the mapping from character codes to Unicode character sequences expressed in
