@@ -2412,6 +2412,14 @@ pub fn output_doc_page(doc: &Document, output: &mut dyn OutputDev, page_num: u32
     Ok(())
 }
 
+/// FORK P4: one page by its object id, so a caller walks the page tree once
+pub fn output_doc_page_id(doc: &Document, output: &mut dyn OutputDev, page_num: u32, object_id: ObjectId) -> Result<(), OutputError> {
+    let empty_resources = Dictionary::new();
+    let mut p = Processor::new();
+    output_doc_inner(page_num, object_id, doc, &mut p, output, &empty_resources)?;
+    Ok(())
+}
+
 fn output_doc_inner<'a>(page_num: u32, object_id: ObjectId, doc: &'a Document, p: & mut Processor<'a>, output: &mut dyn OutputDev, empty_resources: &'a Dictionary) -> Result<(), OutputError> {
     let page_dict = doc.get_object(object_id).unwrap().as_dict().unwrap();
     dlog!("page {} {:?}", page_num, page_dict);
