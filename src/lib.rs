@@ -1863,6 +1863,8 @@ impl<'a> Processor<'a> {
                     let xobject: &Dictionary = get(&doc, resources, b"XObject");
                     let name = operation.operands[0].as_name().unwrap();
                     let xf: &Stream = get(&doc, xobject, name);
+                    // FORK P1: only a form is a content stream; a picture is not drawing (issue 153)
+                    if xf.dict.get(b"Subtype").and_then(|s| s.as_name()).map(|s| s != b"Form").unwrap_or(false) { continue; }
                     let resources = maybe_get_obj(&doc, &xf.dict, b"Resources").and_then(|n| n.as_dict().ok()).unwrap_or(resources);
                     let contents = get_contents(xf);
                     self.process_stream(&doc, contents, resources, &media_box, output, page_num)?;
