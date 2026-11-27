@@ -19,7 +19,6 @@ use std::slice::Iter;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
-use std::marker::PhantomData;
 use std::result::Result;
 use log::{warn, error, debug};
 mod core_fonts;
@@ -795,6 +794,9 @@ trait PdfFont : Debug {
     fn get_width(&self, id: CharCode) -> f64;
     fn next_char(&self, iter: &mut Iter<u8>) -> Option<(CharCode, u8)>;
     fn decode_char(&self, char: CharCode) -> String;
+    // FORK P10: about the bytes the font holds, by which FontCache bounds
+    // what it keeps
+    fn weight(&self) -> usize;
 
         /*fn char_codes<'a>(&'a self, chars: &'a [u8]) -> PdfFontIter {
             let p = self;
@@ -857,6 +859,9 @@ impl<'a> PdfFont for PdfSimpleFont<'a> {
         let s = to_utf8(encoding, &slice);
         s
     }
+    fn weight(&self) -> usize { // FORK P10
+        FONT_BYTES + map_weight(&self.unicode_map) + ENTRY_BYTES * self.widths.len() + self.encoding.as_ref().map_or(0, |e| 2 * e.len())
+    }
 }
 
 
@@ -906,6 +911,9 @@ impl<'a> PdfFont for PdfType3Font<'a> {
         //dlog!("char_code {:?} {:?}", char, self.encoding);
         let s = to_utf8(encoding, &slice);
         s
+    }
+    fn weight(&self) -> usize { // FORK P10
+        FONT_BYTES + map_weight(&self.unicode_map) + ENTRY_BYTES * self.widths.len() + self.encoding.as_ref().map_or(0, |e| 2 * e.len())
     }
 }
 
@@ -1108,6 +1116,9 @@ impl<'a> PdfFont for PdfCIDFont<'a> {
             dlog!("Unknown character {:?} in {:?} {:?}", char, self.font, self.to_unicode);
             "".to_string()
         }
+    }
+    fn weight(&self) -> usize { // FORK P10
+        FONT_BYTES + map_weight(&self.to_unicode) + ENTRY_BYTES * (self.widths.len() + self.encoding.codespace.len() + self.encoding.cid.len())
     }
 }
 
@@ -1711,15 +1722,113 @@ fn make_colorspace<'a>(doc: &'a Document, name: &[u8], resources: &'a Dictionary
     }
 }
 
-struct Processor<'a> {
-    font_table: HashMap<Vec<u8>, Rc<dyn PdfFont + 'a>>,
-    form_depth: u32, // FORK P2
-    _none: PhantomData<&'a ()>,
+/// FORK P10: the fonts of one document, each built once for it, for a
+/// caller that reads the document a page at a time
+/// ([`output_doc_page_id`]).
+///
+/// A font a page's resources refer to by its object id is built at the
+/// first page that sets it, kept here, and given to each later page that
+/// sets the same object, so that its widths and its `/ToUnicode` map are
+/// read from the file once and not once a page. A font written inline in a
+/// resource dictionary, with no object id, is built again on each page that
+/// sets it. Building a font reads the document and the font's dictionary
+/// alone, never the page, so the font kept is the one a later page would
+/// build.
+///
+/// What is kept is bounded, at about 128 MiB of what the fonts' tables
+/// hold: a font that would take the cache past it empties the cache first,
+/// and one that alone passes it is not kept.
+///
+/// A page that panics, its budget spent among the ways, leaves the cache as
+/// it found it but for the fonts the page finished building: a font is kept
+/// only once it is built whole, and a font kept is never changed. A caller
+/// that catches the panic can hand the cache to the next page.
+pub struct FontCache<'a> {
+    doc: &'a Document,
+    fonts: HashMap<ObjectId, Rc<dyn PdfFont + 'a>>,
+    weight: usize,
 }
 
-impl<'a> Processor<'a> {
-    fn new() -> Processor<'a> {
-        Processor { font_table: HashMap::new(), form_depth: 0, _none: PhantomData }
+// FORK P10: the most FontCache keeps, as its fonts' weights; and the parts
+// of a font's weight: the font itself, beside its tables, and each entry of
+// a table (its slot and, in a Unicode map, its text's allocation), to which
+// a map's entry adds the bytes of its text
+const CACHE_BYTES: usize = 128 << 20;
+const FONT_BYTES: usize = 1024;
+const ENTRY_BYTES: usize = 96;
+
+// FORK P10: a Unicode map's weight
+fn map_weight(map: &Option<HashMap<u32, String>>) -> usize {
+    map.as_ref().map_or(0, |m| m.values().map(|s| ENTRY_BYTES + s.len()).sum())
+}
+
+impl<'a> FontCache<'a> {
+    /// An empty cache for `doc`'s fonts.
+    pub fn new(doc: &'a Document) -> FontCache<'a> {
+        FontCache { doc, fonts: HashMap::new(), weight: 0 }
+    }
+
+    // FORK P10: the cache bound to `doc`, emptied first where it held
+    // another document's fonts, as an object id names another object there
+    fn bind(&mut self, doc: &'a Document) {
+        if !std::ptr::eq(self.doc, doc) {
+            *self = FontCache::new(doc);
+        }
+    }
+
+    // FORK P10: the font of object `id`, whose dictionary is `dict`: the one
+    // kept, for a unit of the page's budget, or one built, charged to the
+    // page as any font built is, and kept. A panic while it is built, the
+    // budget's among them, leaves the cache as it was.
+    fn font(&mut self, id: ObjectId, dict: &'a Dictionary) -> Rc<dyn PdfFont + 'a> {
+        if let Some(font) = self.fonts.get(&id) {
+            charge_work(1);
+            return font.clone();
+        }
+        let font = make_font(self.doc, dict);
+        let weight = font.weight();
+        if weight <= CACHE_BYTES {
+            if self.weight + weight > CACHE_BYTES {
+                self.fonts.clear();
+                self.weight = 0;
+            }
+            self.fonts.insert(id, font.clone());
+            self.weight += weight;
+        }
+        font
+    }
+}
+
+struct Processor<'a, 'f> {
+    fonts: &'f mut FontCache<'a>, // FORK P10: the document's
+    page_fonts: HashMap<*const Dictionary, Rc<dyn PdfFont + 'a>>, // FORK P10: the page's, by their dictionaries
+    form_depth: u32, // FORK P2
+}
+
+impl<'a, 'f> Processor<'a, 'f> {
+    fn new(fonts: &'f mut FontCache<'a>) -> Processor<'a, 'f> {
+        Processor { fonts, page_fonts: HashMap::new(), form_depth: 0 }
+    }
+
+    // FORK P10: the font `name` names in `fonts`, a resource dictionary's
+    // /Font. A name is its own resource dictionary's alone, and a form's
+    // /F1 may be another font than its page's, so the page keeps its fonts
+    // by their dictionaries and not by name, each built at most once a
+    // page. A font the resources refer to by object id is the document's
+    // (FontCache), built at most once for it; one written inline in them
+    // is the page's alone.
+    fn font(&mut self, doc: &'a Document, fonts: &'a Dictionary, name: &[u8]) -> Rc<dyn PdfFont + 'a> {
+        let dict: &'a Dictionary = get(doc, fonts, name);
+        let key: *const Dictionary = dict;
+        if let Some(font) = self.page_fonts.get(&key) {
+            return font.clone();
+        }
+        let font = match fonts.get(name).and_then(|o| o.as_reference()) {
+            Ok(id) => self.fonts.font(id, dict),
+            Err(_) => make_font(doc, dict),
+        };
+        self.page_fonts.insert(key, font.clone());
+        font
     }
 
     fn process_stream(&mut self, doc: &'a Document, content: Vec<u8>, resources: &'a Dictionary, media_box: &MediaBox, output: &mut dyn OutputDev, page_num: u32) -> Result<(), OutputError> {
@@ -1854,7 +1963,7 @@ impl<'a> Processor<'a> {
                 "Tf" => {
                     let fonts: &Dictionary = get(&doc, resources, b"Font");
                     let name = operation.operands[0].as_name().unwrap();
-                    let font = self.font_table.entry(name.to_owned()).or_insert_with(|| make_font(doc, get::<&Dictionary>(doc, fonts, name))).clone();
+                    let font = self.font(doc, fonts, name); // FORK P10
                     {
                         /*let file = font.get_descriptor().and_then(|desc| desc.get_file());
                     if let Some(file) = file {
@@ -2547,13 +2656,12 @@ pub fn output_doc(doc: &Document, output: &mut dyn OutputDev) -> Result<(), Outp
     if doc.is_encrypted() {
         error!("Encrypted documents must be decrypted with a password using {{extract_text|extract_text_from_mem|output_doc}}_encrypted");
     }
-    let empty_resources = Dictionary::new();
     let pages = doc.get_pages();
-    let mut p = Processor::new();
+    let mut fonts = FontCache::new(doc); // FORK P10
     for dict in pages {
         let page_num = dict.0;
         let object_id = dict.1;
-        output_doc_inner(page_num, object_id, doc, &mut p, output, &empty_resources)?;
+        output_doc_inner(page_num, object_id, doc, &mut fonts, output)?;
     }
     Ok(())
 }
@@ -2562,11 +2670,9 @@ pub fn output_doc_page(doc: &Document, output: &mut dyn OutputDev, page_num: u32
     if doc.is_encrypted() {
         error!("Encrypted documents must be decrypted with a password using {{extract_text|extract_text_from_mem|output_doc}}_encrypted");
     }
-    let empty_resources = Dictionary::new();
     let pages = doc.get_pages();
     let object_id = pages.get(&page_num).ok_or(lopdf::Error::PageNumberNotFound(page_num))?;
-    let mut p = Processor::new();
-    output_doc_inner(page_num, *object_id, doc, &mut p, output, &empty_resources)?;
+    output_doc_inner(page_num, *object_id, doc, &mut FontCache::new(doc), output)?;
     Ok(())
 }
 
@@ -2577,22 +2683,31 @@ pub fn output_doc_page(doc: &Document, output: &mut dyn OutputDev, page_num: u32
 /// page is read (its content, a form's, a font's file and map, a colour
 /// space's profile). Past it, the reading panics, and a caller that catches
 /// the panic loses the page alone.
-pub fn output_doc_page_id(doc: &Document, output: &mut dyn OutputDev, page_num: u32, object_id: ObjectId, budget: u64) -> Result<(), OutputError> {
+///
+/// FORK P10: with `fonts`, the document's fonts, each built once for it
+/// ([`FontCache`]): one cache made for the document and handed to the call
+/// for each of its pages, so that a page given a font an earlier page built
+/// does not build it again. A cache made for another document is emptied
+/// and made this one's.
+pub fn output_doc_page_id<'a>(doc: &'a Document, output: &mut dyn OutputDev, page_num: u32, object_id: ObjectId, budget: u64, fonts: &mut FontCache<'a>) -> Result<(), OutputError> {
     let _budget = WorkBudget::set(budget); // FORK P6
-    let empty_resources = Dictionary::new();
-    let mut p = Processor::new();
-    output_doc_inner(page_num, object_id, doc, &mut p, output, &empty_resources)?;
+    fonts.bind(doc); // FORK P10
+    output_doc_inner(page_num, object_id, doc, fonts, output)?;
     Ok(())
 }
 
-fn output_doc_inner<'a>(page_num: u32, object_id: ObjectId, doc: &'a Document, p: & mut Processor<'a>, output: &mut dyn OutputDev, empty_resources: &'a Dictionary) -> Result<(), OutputError> {
+fn output_doc_inner<'a>(page_num: u32, object_id: ObjectId, doc: &'a Document, fonts: &mut FontCache<'a>, output: &mut dyn OutputDev) -> Result<(), OutputError> {
     let page_dict = doc.get_object(object_id).unwrap().as_dict().unwrap();
     dlog!("page {} {:?}", page_num, page_dict);
-    // Font resource names (e.g. /F0) are only unique within a page's resource
-    // dictionary; the same name can map to a different font on the next page.
-    // Reset the font cache per page so a stale entry from an earlier page isn't
-    // reused, which would decode text with the wrong font's ToUnicode CMap.
-    p.font_table.clear();
+    // FORK P10: font resource names (e.g. /F0) are unique only within one
+    // resource dictionary, so fonts are kept by what they are and never by
+    // name: the page's by their dictionaries, the document's by their
+    // object ids (Processor::font), where upstream kept a page's by name and
+    // emptied the table at each page. The empty resources a page lacking any
+    // is given are a static, as the fonts the document keeps outlive a call.
+    static EMPTY_RESOURCES: std::sync::OnceLock<Dictionary> = std::sync::OnceLock::new();
+    let empty_resources: &'static Dictionary = EMPTY_RESOURCES.get_or_init(Dictionary::new);
+    let mut p = Processor::new(fonts);
     // XXX: Some pdfs lack a Resources directory
     let resources = get_inherited(doc, page_dict, b"Resources").unwrap_or(empty_resources);
     dlog!("resources {:?}", resources);
@@ -2607,4 +2722,187 @@ fn output_doc_inner<'a>(page_num: u32, object_id: ObjectId, doc: &'a Document, p
     p.process_stream(&doc, content, resources, &media_box, output, page_num)?;
     output.end_page()?;
     Ok(())
+}
+
+// FORK P10: the fonts of a document, built once for it
+#[cfg(test)]
+mod font_cache_tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    // A ToUnicode map giving code `A` the character `to`.
+    fn map(to: char) -> Vec<u8> {
+        format!("/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+                 1 begincodespacerange <00> <ff> endcodespacerange\n\
+                 1 beginbfchar <41> <{:04x}> endbfchar\n\
+                 endcmap CMapName currentdict /CMap defineresource pop end end\n", to as u32).into_bytes()
+    }
+
+    // A simple font of no standard name, its map `map`.
+    fn font(doc: &mut Document, map: Vec<u8>) -> ObjectId {
+        let map = doc.add_object(Stream::new(Dictionary::new(), map));
+        let mut font = Dictionary::new();
+        font.set("Type", "Font");
+        font.set("Subtype", "Type1");
+        font.set("BaseFont", "Kit");
+        font.set("Encoding", "WinAnsiEncoding");
+        font.set("ToUnicode", map);
+        doc.add_object(font)
+    }
+
+    // Resources whose /F1 is font `id`.
+    fn f1(id: ObjectId) -> Dictionary {
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", id);
+        let mut resources = Dictionary::new();
+        resources.set("Font", fonts);
+        resources
+    }
+
+    // The code `A` drawn in /F1.
+    const DRAW_A: &[u8] = b"BT /F1 12 Tf 72 720 Td (A) Tj ET";
+
+    // A document of one page for each of `pages`, its content and resources.
+    fn document(build: impl FnOnce(&mut Document) -> Vec<(Vec<u8>, Dictionary)>) -> Document {
+        let mut doc = Document::with_version("1.5");
+        let pages = build(&mut doc);
+        let tree = doc.new_object_id();
+        let mut kids = Vec::new();
+        for (content, resources) in pages {
+            let content = doc.add_object(Stream::new(Dictionary::new(), content));
+            let mut page = Dictionary::new();
+            page.set("Type", "Page");
+            page.set("Parent", tree);
+            page.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+            page.set("Contents", content);
+            page.set("Resources", resources);
+            kids.push(doc.add_object(page).into());
+        }
+        let mut root = Dictionary::new();
+        root.set("Type", "Pages");
+        root.set("Count", kids.len() as i64);
+        root.set("Kids", kids);
+        doc.objects.insert(tree, Object::Dictionary(root));
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", "Catalog");
+        catalog.set("Pages", tree);
+        let catalog = doc.add_object(catalog);
+        doc.trailer.set("Root", catalog);
+        doc
+    }
+
+    // Page `n`'s text, from 1, within `budget`; `None` where it panics.
+    fn page<'a>(doc: &'a Document, fonts: &mut FontCache<'a>, n: u32, budget: u64) -> Option<String> {
+        let id = doc.get_pages()[&n];
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut text = String::new();
+            output_doc_page_id(doc, &mut PlainTextOutput::new(&mut text), n, id, budget, fonts).ok()?;
+            Some(text.trim().to_string())
+        })).ok().flatten()
+    }
+
+    #[test]
+    fn a_font_an_earlier_page_built_is_not_built_again() {
+        let doc = document(|doc| {
+            let f = font(doc, map('x'));
+            vec![(DRAW_A.to_vec(), f1(f)), (DRAW_A.to_vec(), f1(f))]
+        });
+        // Building the font costs more than 50 units, and a page given it
+        // built costs less.
+        let mut fonts = FontCache::new(&doc);
+        assert_eq!(page(&doc, &mut fonts, 2, 50), None);
+        assert_eq!(page(&doc, &mut fonts, 1, 2_000_000).as_deref(), Some("x"));
+        assert_eq!(fonts.fonts.len(), 1);
+        assert_eq!(page(&doc, &mut fonts, 2, 50).as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn a_page_lost_while_a_font_is_built_keeps_nothing() {
+        let doc = document(|doc| {
+            let f = font(doc, map('x'));
+            let mut bad = Dictionary::new();
+            bad.set("Type", "Font");
+            bad.set("Subtype", "Type1");
+            bad.set("BaseFont", "Kit");
+            bad.set("Encoding", "NoSuchEncoding");
+            let bad = doc.add_object(bad);
+            vec![(DRAW_A.to_vec(), f1(f)), (DRAW_A.to_vec(), f1(bad))]
+        });
+        let mut fonts = FontCache::new(&doc);
+        // The budget spent while the font is built.
+        assert_eq!(page(&doc, &mut fonts, 1, 50), None);
+        assert!(fonts.fonts.is_empty() && fonts.weight == 0);
+        // A font whose building panics.
+        assert_eq!(page(&doc, &mut fonts, 2, 2_000_000), None);
+        assert!(fonts.fonts.is_empty() && fonts.weight == 0);
+        // The next page builds the font whole, and keeps it.
+        assert_eq!(page(&doc, &mut fonts, 1, 2_000_000).as_deref(), Some("x"));
+        assert_eq!(fonts.fonts.len(), 1);
+    }
+
+    #[test]
+    fn fonts_of_one_name_in_two_resource_dictionaries_are_each_their_own() {
+        let doc = document(|doc| {
+            let (x, y) = (font(doc, map('x')), font(doc, map('y')));
+            let mut form = Dictionary::new();
+            form.set("Type", "XObject");
+            form.set("Subtype", "Form");
+            form.set("BBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+            form.set("Resources", f1(y));
+            let form = doc.add_object(Stream::new(form, b"BT /F1 12 Tf 72 700 Td (A) Tj ET".to_vec()));
+            let mut forms = Dictionary::new();
+            forms.set("Fm1", form);
+            let mut resources = f1(x);
+            resources.set("XObject", forms);
+            vec![
+                (DRAW_A.to_vec(), f1(x)),
+                (DRAW_A.to_vec(), f1(y)),
+                ([DRAW_A, b" /Fm1 Do"].concat(), resources),
+            ]
+        });
+        let mut fonts = FontCache::new(&doc);
+        assert_eq!(page(&doc, &mut fonts, 1, 2_000_000).as_deref(), Some("x"));
+        assert_eq!(page(&doc, &mut fonts, 2, 2_000_000).as_deref(), Some("y"));
+        let third = page(&doc, &mut fonts, 3, 2_000_000).unwrap();
+        assert!(third.contains('x') && third.contains('y'), "{:?}", third);
+    }
+
+    #[test]
+    fn a_cache_handed_another_document_is_emptied_first() {
+        // Two documents alike but for their font's map, its object the same.
+        let one = document(|doc| { let f = font(doc, map('x')); vec![(DRAW_A.to_vec(), f1(f))] });
+        let two = document(|doc| { let f = font(doc, map('y')); vec![(DRAW_A.to_vec(), f1(f))] });
+        let mut fonts = FontCache::new(&one);
+        assert_eq!(page(&one, &mut fonts, 1, 2_000_000).as_deref(), Some("x"));
+        assert_eq!(page(&two, &mut fonts, 1, 2_000_000).as_deref(), Some("y"));
+        assert!(std::ptr::eq(fonts.doc, &two) && fonts.fonts.len() == 1);
+    }
+
+    #[test]
+    fn what_the_cache_keeps_is_bounded() {
+        // Fonts of 53,248 codes each, one a page: some twenty-five fill the
+        // bound.
+        let wide = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+                     1 begincodespacerange <0000> <ffff> endcodespacerange\n\
+                     1 beginbfrange <0000> <cfff> <0041> endbfrange\n\
+                     endcmap CMapName currentdict /CMap defineresource pop end end\n";
+        let doc = document(|doc| (0..30).map(|_| {
+            let mut font = Dictionary::new();
+            font.set("Type", "Font");
+            font.set("Subtype", "Type1");
+            font.set("BaseFont", "Kit");
+            font.set("Encoding", "WinAnsiEncoding");
+            let map = doc.add_object(Stream::new(Dictionary::new(), wide.to_vec()));
+            font.set("ToUnicode", map);
+            (b"BT /F1 12 Tf 72 720 Td (\x00) Tj ET".to_vec(), f1(doc.add_object(font)))
+        }).collect());
+        let mut fonts = FontCache::new(&doc);
+        let mut most = 0;
+        for n in 1..=30 {
+            assert!(page(&doc, &mut fonts, n, u64::MAX).is_some());
+            assert!(fonts.weight <= CACHE_BYTES);
+            most = most.max(fonts.fonts.len());
+        }
+        assert!(most > 1 && fonts.fonts.len() < most, "{} {}", most, fonts.fonts.len());
+    }
 }
