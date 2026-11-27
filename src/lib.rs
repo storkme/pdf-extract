@@ -1737,16 +1737,27 @@ fn make_colorspace<'a>(doc: &'a Document, name: &[u8], resources: &'a Dictionary
 ///
 /// What is kept is bounded, at about 128 MiB of what the fonts' tables
 /// hold: a font that would take the cache past it empties the cache first,
-/// and one that alone passes it is not kept.
+/// and one that alone passes it is kept alone (FORK P13).
+///
+/// FORK P13: a font the cache put out, set again by a later page, is built
+/// again out of an allowance for the file, 128 MiB of the weights of fonts
+/// built again; one the allowance left cannot build ends its page at once,
+/// as a page past its budget ends, and nothing is built. So fonts that
+/// together pass the bound, set again and again, cost the file a bounded
+/// amount of work, not one build a page. Where no budget is set
+/// ([`output_doc`]), neither is the allowance.
 ///
 /// A page that panics, its budget spent among the ways, leaves the cache as
-/// it found it but for the fonts the page finished building: a font is kept
-/// only once it is built whole, and a font kept is never changed. A caller
-/// that catches the panic can hand the cache to the next page.
+/// it found it but for the fonts the page finished building, and the
+/// allowance spent on one it began to build again: a font is kept only once
+/// it is built whole, and a font kept is never changed. A caller that
+/// catches the panic can hand the cache to the next page.
 pub struct FontCache<'a> {
     doc: &'a Document,
     fonts: HashMap<ObjectId, Rc<dyn PdfFont + 'a>>,
     weight: usize,
+    built: HashMap<ObjectId, usize>, // FORK P13: the weight of each font built, held or put out
+    again: usize, // FORK P13: what is left of the file's allowance, AGAIN_BYTES
 }
 
 // FORK P10: the most FontCache keeps, as its fonts' weights; and the parts
@@ -1757,6 +1768,10 @@ const CACHE_BYTES: usize = 128 << 20;
 const FONT_BYTES: usize = 1024;
 const ENTRY_BYTES: usize = 96;
 
+// FORK P13: the weights of fonts a file may build again, each having been
+// built and put out of the cache: as much again as the cache holds.
+const AGAIN_BYTES: usize = CACHE_BYTES;
+
 // FORK P10: a Unicode map's weight
 fn map_weight(map: &Option<HashMap<u32, String>>) -> usize {
     map.as_ref().map_or(0, |m| m.values().map(|s| ENTRY_BYTES + s.len()).sum())
@@ -1765,7 +1780,7 @@ fn map_weight(map: &Option<HashMap<u32, String>>) -> usize {
 impl<'a> FontCache<'a> {
     /// An empty cache for `doc`'s fonts.
     pub fn new(doc: &'a Document) -> FontCache<'a> {
-        FontCache { doc, fonts: HashMap::new(), weight: 0 }
+        FontCache { doc, fonts: HashMap::new(), weight: 0, built: HashMap::new(), again: AGAIN_BYTES } // FORK P13
     }
 
     // FORK P10: the cache bound to `doc`, emptied first where it held
@@ -1779,22 +1794,47 @@ impl<'a> FontCache<'a> {
     // FORK P10: the font of object `id`, whose dictionary is `dict`: the one
     // kept, for a unit of the page's budget, or one built, charged to the
     // page as any font built is, and kept. A panic while it is built, the
-    // budget's among them, leaves the cache as it was.
+    // budget's among them, leaves the fonts kept as they were.
+    //
+    // FORK P13: every font built is kept, one that would take the cache past
+    // its bound after the cache is emptied, so one that alone passes the
+    // bound is kept alone. Keeping it holds no more than building it took,
+    // and one font's weight is bounded by the file and one page's budget:
+    // an entry of its tables made from an item of an array of the file (a
+    // width, a name of a /Differences) weighs less than the 120 bytes
+    // lopdf's document already holds for that item, whatever it is charged
+    // (16 widths a unit, P9, and none for an inner array of a /W of up to
+    // 15); every other entry is charged a unit or more (a bfrange's code, a
+    // unit each; an entry parsed, two bytes or more at half a unit each),
+    // for at most about 100 bytes of weight, 96 and its text. So one font
+    // weighs at most about 200 MB beside its file's arrays at a budget of
+    // 2,000,000 units. Since every font built is kept, a font built before
+    // and not held is one the cache put out: building it again spends its
+    // weight of the file's allowance first, and where what is left is less,
+    // the page ends at once, as a page past its budget ends, and nothing is
+    // built. As the budget, the allowance holds only where a budget is set
+    // (P6): output_doc, which sets none, builds such a font again, as
+    // upstream did on every page.
     fn font(&mut self, id: ObjectId, dict: &'a Dictionary) -> Rc<dyn PdfFont + 'a> {
         if let Some(font) = self.fonts.get(&id) {
             charge_work(1);
             return font.clone();
         }
+        if let Some(&weight) = self.built.get(&id) { // FORK P13
+            if weight > self.again && WORK_LEFT.with(|left| left.get().is_some()) {
+                std::panic::panic_any(WORK_SPENT);
+            }
+            self.again = self.again.saturating_sub(weight);
+        }
         let font = make_font(self.doc, dict);
         let weight = font.weight();
-        if weight <= CACHE_BYTES {
-            if self.weight + weight > CACHE_BYTES {
-                self.fonts.clear();
-                self.weight = 0;
-            }
-            self.fonts.insert(id, font.clone());
-            self.weight += weight;
+        if self.weight + weight > CACHE_BYTES { // FORK P13: the font kept whatever its weight
+            self.fonts.clear();
+            self.weight = 0;
         }
+        self.fonts.insert(id, font.clone());
+        self.weight += weight;
+        self.built.insert(id, weight); // FORK P13
         font
     }
 }
@@ -3103,5 +3143,115 @@ mod font_cache_tests {
         let start = std::time::Instant::now();
         assert_eq!(page(&doc, &mut fonts, 2, 2_000_000), None);
         assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
+    // FORK P13: a simple font whose map is one bfrange of `codes` codes, as
+    // finding 05 wrote them: two lines that weigh about 96 bytes a code.
+    fn ranged(doc: &mut Document, codes: u32) -> ObjectId {
+        font(doc, format!("/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+                           1 begincodespacerange <000000> <ffffff> endcodespacerange\n\
+                           1 beginbfrange <000000> <{:06x}> <0000> endbfrange\n\
+                           endcmap CMapName currentdict /CMap defineresource pop end end\n", codes - 1).into_bytes())
+    }
+
+    // FORK P13: a page that draws `A` in each of `fonts`, named /F1 on.
+    fn drawn_in(fonts: &[ObjectId]) -> (Vec<u8>, Dictionary) {
+        let mut names = Dictionary::new();
+        let mut content = b"BT 72 720 Td".to_vec();
+        for (k, id) in fonts.iter().enumerate() {
+            names.set(format!("F{}", k + 1), *id);
+            content.extend(format!(" /F{} 12 Tf (A) Tj", k + 1).into_bytes());
+        }
+        content.extend(b" ET");
+        (content, with_fonts(names))
+    }
+
+    // FORK P13: finding 05's shape A. A font that alone passes the bound,
+    // here by 78 KB, was never kept, and every page that set it built it
+    // again; it is kept, alone, and a book of 300 pages that set it builds
+    // it once.
+    #[test]
+    fn a_font_past_the_bound_alone_is_kept_alone() {
+        let doc = document(|doc| {
+            let heavy = ranged(doc, 1_400_000);
+            (0..300).map(|_| drawn_in(&[heavy])).collect()
+        });
+        let mut fonts = FontCache::new(&doc);
+        assert!(page(&doc, &mut fonts, 1, 2_000_000).is_some());
+        assert!(fonts.fonts.len() == 1 && fonts.weight > CACHE_BYTES, "{} {}", fonts.fonts.len(), fonts.weight);
+        // Building it costs 1.4 million units; each page after reads in a
+        // thousand.
+        let start = std::time::Instant::now();
+        for n in 2..=300 {
+            assert!(page(&doc, &mut fonts, n, 1_000).is_some(), "page {}", n);
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
+    // FORK P13: finding 05's shape B. Two fonts that together pass the
+    // bound, both set on every page of 300, emptied the cache at each build
+    // and were both built on every page, each page inside its budget, the
+    // file past any caller's time. Built again, a font the cache put out
+    // spends the file's allowance; past it, a page that needs one is lost
+    // at once, nothing built.
+    #[test]
+    fn fonts_that_together_pass_the_bound_are_built_again_within_the_allowance() {
+        let mut ids = Vec::new();
+        let doc = document(|doc| {
+            ids = vec![ranged(doc, 700_000), ranged(doc, 700_000)];
+            (0..300).map(|_| drawn_in(&ids)).collect()
+        });
+        let start = std::time::Instant::now();
+        let mut fonts = FontCache::new(&doc);
+        // The first page builds both, and keeps the second.
+        assert!(page(&doc, &mut fonts, 1, 2_000_000).is_some());
+        // The second builds the first again, half the allowance, and puts
+        // the second out, which the allowance left cannot build again.
+        assert_eq!(page(&doc, &mut fonts, 2, 2_000_000), None);
+        assert!(fonts.fonts.len() == 1 && fonts.fonts.contains_key(&ids[0]));
+        let (held, weight) = (fonts.fonts[&ids[0]].clone(), fonts.weight);
+        // Every page after is lost at once, with no budget to end it, and
+        // builds nothing: what is held is as it was.
+        let lost = std::time::Instant::now();
+        for n in 3..=300 {
+            assert_eq!(page(&doc, &mut fonts, n, u64::MAX), None, "page {}", n);
+            assert!(fonts.fonts.len() == 1 && Rc::ptr_eq(&fonts.fonts[&ids[0]], &held) && fonts.weight == weight);
+        }
+        assert!(lost.elapsed() < std::time::Duration::from_secs(1), "{:?}", lost.elapsed());
+        assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
+    }
+
+    // FORK P13: as the budget, the allowance holds only where a budget is
+    // set: output_doc, which sets none, reads every page, building again.
+    #[test]
+    fn with_no_budget_set_a_font_put_out_is_built_again() {
+        let doc = document(|doc| {
+            let ids = vec![ranged(doc, 700_000), ranged(doc, 700_000)];
+            vec![drawn_in(&ids), drawn_in(&ids)]
+        });
+        let mut text = String::new();
+        output_doc(&doc, &mut PlainTextOutput::new(&mut text)).unwrap();
+        assert_eq!(text.matches('A').count(), 4, "{:?}", text);
+    }
+
+    // FORK P13: a page lost while it builds again a font the cache put out
+    // leaves the fonts held as they were; the allowance counts the build
+    // begun.
+    #[test]
+    fn a_page_lost_while_a_font_is_built_again_keeps_the_fonts_held() {
+        let mut ids = Vec::new();
+        let doc = document(|doc| {
+            ids = vec![ranged(doc, 700_000), ranged(doc, 700_000)];
+            vec![drawn_in(&ids), drawn_in(&ids[..1])]
+        });
+        let mut fonts = FontCache::new(&doc);
+        assert!(page(&doc, &mut fonts, 1, 2_000_000).is_some());
+        assert!(fonts.fonts.len() == 1 && fonts.fonts.contains_key(&ids[1]));
+        let weight = fonts.weight;
+        assert_eq!(page(&doc, &mut fonts, 2, 1_000), None);
+        assert!(fonts.fonts.len() == 1 && fonts.fonts.contains_key(&ids[1]) && fonts.weight == weight);
+        let start = std::time::Instant::now();
+        assert_eq!(page(&doc, &mut fonts, 2, u64::MAX), None);
+        assert!(start.elapsed() < std::time::Duration::from_millis(100), "{:?}", start.elapsed());
     }
 }
