@@ -1039,7 +1039,7 @@ impl<'a> PdfCIDFont<'a> {
         if let Some(w) = w {
             while i < w.len() {
                 if let &Object::Array(ref wa) = w[i+1] {
-                    charge_work((wa.len() / 16) as u64); // FORK P9: as an array read
+                    charge_parts(64 * wa.len() as u64); // FORK P14: a unit for each 16 widths, as an array read (P9), what falls short carried
                     let cid = w[i].as_i64().expect("id should be num");
                     let mut j = 0;
                     dlog!("wa: {:?} -> {:?}", cid, wa);
@@ -1087,7 +1087,7 @@ impl<'a> PdfFont for PdfCIDFont<'a> {
         // FORK P9: the scan below looks at each of the CMap's ranges, the
         // code space's up to four times, at about 0.5 ns a range: a unit
         // for each 1,024 it may look at
-        charge_scanned(4 * self.encoding.codespace.len() + self.encoding.cid.len()); // FORK P14
+        charge_parts((4 * self.encoding.codespace.len() + self.encoding.cid.len()) as u64); // FORK P14: a part for each range
         let mut c = *iter.next()? as u32;
         let mut code = None;
         'outer: for width in 1..=4 {
@@ -1336,20 +1336,21 @@ fn charge_parsed(len: usize) {
     charge_work((len as u64).div_ceil(2));
 }
 
-// FORK P14: a unit for each 1,024 ranges a Type0 font's characters may
-// scan (PdfCIDFont::next_char). A character's scan was charged its ranges
-// over 1,024, rounded down, so that a scan of up to 1,023 ranges cost
-// nothing however many characters made it; what each falls short of a
-// unit is now carried to the next, on the reading's thread, from nothing
-// at each page's budget set.
+// FORK P14: charge `parts` of a unit, 1,024 to a unit, what falls short of
+// a whole unit carried to the next charge, on the reading's thread, from
+// nothing at each page's budget set. Charged rounded down, work done in
+// many small pieces cost nothing however many there were: a Type0 font's
+// scan of up to 1,023 ranges for each character (PdfCIDFont::next_char), a
+// part a range, and its /W's inner arrays of up to 15 widths, 64 parts a
+// width, a unit for 16 as P9 prices an array read.
 thread_local! {
-    static SCANNED: std::cell::Cell<u64> = std::cell::Cell::new(0);
+    static PARTS: std::cell::Cell<u64> = std::cell::Cell::new(0);
 }
 
-fn charge_scanned(ranges: usize) {
-    let scanned = SCANNED.with(|s| s.get()) + ranges as u64;
-    SCANNED.with(|s| s.set(scanned % 1024));
-    charge_work(scanned / 1024);
+fn charge_parts(parts: u64) {
+    let parts = PARTS.with(|p| p.get()) + parts;
+    PARTS.with(|p| p.set(parts % 1024));
+    charge_work(parts / 1024);
 }
 
 // FORK P6: a page's budget, set for as long as this lives; dropped, by a
@@ -1359,7 +1360,7 @@ struct WorkBudget;
 impl WorkBudget {
     fn set(units: u64) -> WorkBudget {
         WORK_LEFT.with(|left| left.set(Some(units)));
-        SCANNED.with(|s| s.set(0)); // FORK P14
+        PARTS.with(|p| p.set(0)); // FORK P14
         WorkBudget
     }
 }
@@ -1813,25 +1814,23 @@ impl<'a> FontCache<'a> {
     // page as any font built is, and kept. A panic while it is built, the
     // budget's among them, leaves the fonts kept as they were.
     //
-    // FORK P13: every font built is kept, one that would take the cache past
-    // its bound after the cache is emptied, so one that alone passes the
-    // bound is kept alone. Keeping it holds no more than building it took,
-    // and one font's weight is bounded by the file and one page's budget:
-    // an entry of its tables made from an item of an array of the file (a
-    // width, a name of a /Differences) weighs less than the 120 bytes
-    // lopdf's document already holds for that item, whatever it is charged
-    // (16 widths a unit, P9, and none for an inner array of a /W of up to
-    // 15); every other entry is charged a unit or more (a bfrange's code, a
-    // unit each; an entry parsed, two bytes or more at half a unit each),
-    // for at most about 100 bytes of weight, 96 and its text. So one font
-    // weighs at most about 200 MB beside its file's arrays at a budget of
-    // 2,000,000 units. Since every font built is kept, a font built before
-    // and not held is one the cache put out: building it again spends its
-    // weight of the file's allowance first, and where what is left is less,
-    // the page ends at once, as a page past its budget ends, and nothing is
-    // built. As the budget, the allowance holds only where a budget is set
-    // (P6): output_doc, which sets none, builds such a font again, as
-    // upstream did on every page.
+    // FORK P13: every font built is kept, one that would take the cache past its
+    // bound after the cache is emptied, so one that alone passes the bound is
+    // kept alone. Keeping it holds no more than building it took, and one font's
+    // weight is bounded by the file and one page's budget: an entry of its
+    // tables made from an item of an array of the file (a width, a name of a
+    // /Differences) weighs less than the 120 bytes lopdf's document already
+    // holds for that item, whatever it is charged (16 widths a unit, P9 and
+    // P14); every other entry is charged a unit or more (a bfrange's code, a
+    // unit each; an entry parsed, two bytes or more at half a unit each), for at
+    // most about 100 bytes of weight, 96 and its text. So one font weighs at
+    // most about 200 MB beside its file's arrays at a budget of 2,000,000 units.
+    // Since every font built is kept, a font built before and not held is one
+    // the cache put out: building it again spends its weight of the file's
+    // allowance first, and where what is left is less, the page ends at once, as
+    // a page past its budget ends, and nothing is built. As the budget, the
+    // allowance holds only where a budget is set (P6): output_doc, which sets
+    // none, builds such a font again, as upstream did on every page.
     fn font(&mut self, id: ObjectId, dict: &'a Dictionary) -> Rc<dyn PdfFont + 'a> {
         if let Some(font) = self.fonts.get(&id) {
             charge_work(1);
@@ -3336,5 +3335,40 @@ mod font_cache_tests {
         let within = |a: u64, b: u64, ranges: u64| (b - a).abs_diff(CHARS * ranges / 1024) <= 2;
         assert!(within(one, most, 1023 - 5), "{} {} {}", one, most, more);
         assert!(within(most, more, 1027 - 1023), "{} {} {}", one, most, more);
+    }
+
+    // FORK P14: a Type0 font of one range whose descendant's /W is
+    // `widths` widths written in arrays of `per`, each after its first CID.
+    fn type0_widths(doc: &mut Document, widths: u32, per: u32) -> ObjectId {
+        let font = type0(doc, 1);
+        let cid = doc.get_dictionary(font).unwrap().get(b"DescendantFonts").unwrap().as_array().unwrap()[0].as_reference().unwrap();
+        let mut w: Vec<Object> = Vec::new();
+        for first in (0..widths).step_by(per as usize) {
+            w.push((first as i64).into());
+            w.push(Object::Array((first..(first + per).min(widths)).map(|_| 500.into()).collect()));
+        }
+        doc.get_object_mut(cid).unwrap().as_dict_mut().unwrap().set("W", w);
+        font
+    }
+
+    // FORK P14: a Type0 font's /W was charged a unit for each 16 widths of
+    // each inner array, rounded down, so that arrays of 15 cost nothing
+    // beside their two places in the outer array; what each falls short of
+    // a unit is carried, and the same widths cost the same in arrays of 15
+    // as of 16, but for the outer array's places.
+    #[test]
+    fn widths_are_charged_however_they_are_split() {
+        const WIDTHS: u32 = 61_440;
+        let doc = document(|doc| [15, 16].iter().map(|&per| {
+            let font = type0_widths(doc, WIDTHS, per);
+            (b"BT /F1 12 Tf 72 720 Td (\x00A) Tj ET".to_vec(), f1(font))
+        }).collect());
+        // Each page builds its font.
+        let fifteens = charged(&doc, &mut FontCache::new(&doc), 1);
+        let sixteens = charged(&doc, &mut FontCache::new(&doc), 2);
+        // The outer arrays' places: 2 for each inner array, 16 a unit.
+        let places = (2 * (WIDTHS / 15 - WIDTHS / 16) / 16) as u64;
+        assert!(fifteens.abs_diff(sixteens) <= places + 2, "{} {} {}", fifteens, sixteens, places);
+        assert!(sixteens >= (WIDTHS / 16) as u64, "{}", sixteens);
     }
 }
