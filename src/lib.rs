@@ -1784,18 +1784,28 @@ fn make_colorspace<'a>(doc: &'a Document, name: &[u8], resources: &'a Dictionary
 /// amount of work, not one build a page. Where no budget is set
 /// ([`output_doc`]), neither is the allowance.
 ///
+/// FORK P16: a font whose build panicked, other than at its page's budget,
+/// is not built again: a later page that sets it ends at once, as it would
+/// after the same work, the build being the same on every page.
+///
 /// A page that panics, its budget spent among the ways, leaves the cache as
-/// it found it but for the fonts the page finished building, and the
-/// allowance spent on one it began to build again: a font is kept only once
-/// it is built whole, and a font kept is never changed. A caller that
-/// catches the panic can hand the cache to the next page.
+/// it found it but for the fonts the page finished building, the allowance
+/// spent on one it began to build again, and the font whose build panicked
+/// (FORK P16): a font is kept only once it is built whole, and a font kept
+/// is never changed. A caller that catches the panic can hand the cache to
+/// the next page.
 pub struct FontCache<'a> {
     doc: &'a Document,
     fonts: HashMap<ObjectId, Rc<dyn PdfFont + 'a>>,
     weight: usize,
     built: HashMap<ObjectId, usize>, // FORK P13: the weight of each font built, held or put out
     again: usize, // FORK P13: what is left of the file's allowance, AGAIN_BYTES
+    failed: std::collections::HashSet<ObjectId>, // FORK P16: fonts whose build panicked, other than at the budget
 }
+
+// FORK P16: the message a page panics with where it sets a font whose build
+// panicked on an earlier page
+const FONT_FAILED: &str = "pdf-extract: the font's build panicked on an earlier page";
 
 // FORK P10: the most FontCache keeps, as its fonts' weights; and the parts
 // of a font's weight: the font itself, beside its tables, and each entry of
@@ -1817,7 +1827,7 @@ fn map_weight(map: &Option<HashMap<u32, String>>) -> usize {
 impl<'a> FontCache<'a> {
     /// An empty cache for `doc`'s fonts.
     pub fn new(doc: &'a Document) -> FontCache<'a> {
-        FontCache { doc, fonts: HashMap::new(), weight: 0, built: HashMap::new(), again: AGAIN_BYTES } // FORK P13
+        FontCache { doc, fonts: HashMap::new(), weight: 0, built: HashMap::new(), again: AGAIN_BYTES, failed: Default::default() } // FORK P13, P16
     }
 
     // FORK P10: the cache bound to `doc`, emptied first where it held
@@ -1850,18 +1860,42 @@ impl<'a> FontCache<'a> {
     // a page past its budget ends, and nothing is built. As the budget, the
     // allowance holds only where a budget is set (P6): output_doc, which sets
     // none, builds such a font again, as upstream did on every page.
+    //
+    // FORK P16: a build that panics, other than at the page's budget, is
+    // caught, its font's id remembered, and the panic resumed, reaching the
+    // caller as before; a later page that sets the font ends at once, which
+    // it would after the same work, as a build reads the document and the
+    // font's dictionary alone. A build the page's budget cut short is not
+    // remembered, since a later page with its budget whole may finish it:
+    // each try is bounded by its page's budget, and the tries together by
+    // the file's budget its caller keeps (last_page_work). Where no budget
+    // is set, the first such panic ends output_doc's reading, and the cache
+    // made for it, so that no page meets the record and the reading is
+    // upstream's.
     fn font(&mut self, id: ObjectId, dict: &'a Dictionary) -> Rc<dyn PdfFont + 'a> {
         if let Some(font) = self.fonts.get(&id) {
             charge_work(1);
             return font.clone();
         }
+        if self.failed.contains(&id) { // FORK P16
+            std::panic::panic_any(FONT_FAILED); // FORK P16
+        } // FORK P16
         if let Some(&weight) = self.built.get(&id) { // FORK P13
             if weight > self.again && WORK_LEFT.with(|left| left.get().is_some()) {
                 std::panic::panic_any(WORK_SPENT);
             }
             self.again = self.again.saturating_sub(weight);
         }
-        let font = make_font(self.doc, dict);
+        let doc = self.doc; // FORK P16
+        let font = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_font(doc, dict))) { // FORK P16
+            Ok(font) => font, // FORK P16
+            Err(panic) => { // FORK P16
+                if panic.downcast_ref::<&str>() != Some(&WORK_SPENT) { // FORK P16
+                    self.failed.insert(id); // FORK P16
+                } // FORK P16
+                std::panic::resume_unwind(panic) // FORK P16
+            } // FORK P16
+        }; // FORK P16
         let weight = font.weight();
         if self.weight + weight > CACHE_BYTES { // FORK P13: the font kept whatever its weight
             self.fonts.clear();
@@ -3212,15 +3246,28 @@ mod font_cache_tests {
             (0..300).map(|_| drawn_in(&[heavy])).collect()
         });
         let mut fonts = FontCache::new(&doc);
+        let start = std::time::Instant::now(); // FORK P16
         assert!(page(&doc, &mut fonts, 1, 2_000_000).is_some());
+        let build = start.elapsed(); // FORK P16
         assert!(fonts.fonts.len() == 1 && fonts.weight > CACHE_BYTES, "{} {}", fonts.fonts.len(), fonts.weight);
         // Building it costs 1.4 million units; each page after reads in a
         // thousand.
-        let start = std::time::Instant::now();
+        let mut times = Vec::new(); // FORK P16
         for n in 2..=300 {
+            let start = std::time::Instant::now(); // FORK P16
             assert!(page(&doc, &mut fonts, n, 1_000).is_some(), "page {}", n);
+            times.push(start.elapsed()); // FORK P16
         }
-        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+        assert!(middle(times) < build / 100, "{:?}", build); // FORK P16
+    }
+
+    // FORK P16: the middle of `times`: what most of the pages took, where
+    // another test freeing hundreds of megabytes on another thread can stall
+    // one page of this one for most of a second, as the tests of P13 and P16
+    // do.
+    fn middle(mut times: Vec<std::time::Duration>) -> std::time::Duration {
+        times.sort();
+        times[times.len() / 2]
     }
 
     // FORK P13: finding 05's shape B. Two fonts that together pass the
@@ -3240,6 +3287,7 @@ mod font_cache_tests {
         let mut fonts = FontCache::new(&doc);
         // The first page builds both, and keeps the second.
         assert!(page(&doc, &mut fonts, 1, 2_000_000).is_some());
+        let builds = start.elapsed(); // FORK P16
         // The second builds the first again, half the allowance, and puts
         // the second out, which the allowance left cannot build again.
         assert_eq!(page(&doc, &mut fonts, 2, 2_000_000), None);
@@ -3247,12 +3295,15 @@ mod font_cache_tests {
         let (held, weight) = (fonts.fonts[&ids[0]].clone(), fonts.weight);
         // Every page after is lost at once, with no budget to end it, and
         // builds nothing: what is held is as it was.
-        let lost = std::time::Instant::now();
+        let mut times = Vec::new(); // FORK P16
         for n in 3..=300 {
+            let lost = std::time::Instant::now(); // FORK P16
             assert_eq!(page(&doc, &mut fonts, n, u64::MAX), None, "page {}", n);
+            times.push(lost.elapsed()); // FORK P16
+            assert!(last_page_work() < 1_000, "page {}: {}", n, last_page_work()); // FORK P16
             assert!(fonts.fonts.len() == 1 && Rc::ptr_eq(&fonts.fonts[&ids[0]], &held) && fonts.weight == weight);
         }
-        assert!(lost.elapsed() < std::time::Duration::from_secs(1), "{:?}", lost.elapsed());
+        assert!(middle(times) < builds / 100, "{:?}", builds); // FORK P16
         assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
     }
 
@@ -3285,9 +3336,8 @@ mod font_cache_tests {
         let weight = fonts.weight;
         assert_eq!(page(&doc, &mut fonts, 2, 1_000), None);
         assert!(fonts.fonts.len() == 1 && fonts.fonts.contains_key(&ids[1]) && fonts.weight == weight);
-        let start = std::time::Instant::now();
         assert_eq!(page(&doc, &mut fonts, 2, u64::MAX), None);
-        assert!(start.elapsed() < std::time::Duration::from_millis(100), "{:?}", start.elapsed());
+        assert!(last_page_work() < 1_000, "{}", last_page_work()); // FORK P16: lost at once, nothing built
     }
 
     // FORK P14: a Type0 font whose /Encoding is a CMap of `ranges` cid
@@ -3430,5 +3480,104 @@ mod font_cache_tests {
         assert_eq!(page(&doc, &mut fonts, 3, 2_000_000), None);
         let spent = last_page_work();
         assert!(spent >= 100 && spent < 2_000_000, "{}", spent);
+    }
+
+    // FORK P16: finding 08's simple font: its map one bfrange of `codes`
+    // codes, its /Widths not running from /FirstChar to /LastChar, so that
+    // its build panics at its end, after the map is built.
+    fn dying(doc: &mut Document, codes: u32) -> ObjectId {
+        let id = ranged(doc, codes);
+        let font = doc.get_object_mut(id).unwrap().as_dict_mut().unwrap();
+        font.set("FirstChar", 65);
+        font.set("LastChar", 90);
+        font.set("Widths", vec![500.into(), 501.into()]);
+        id
+    }
+
+    // FORK P16: the same with a Type0 font whose descendant lacks its
+    // /FontDescriptor, found missing after the map is built.
+    fn dying_type0(doc: &mut Document, codes: u32) -> ObjectId {
+        let font = type0(doc, 1);
+        let cid = doc.get_dictionary(font).unwrap().get(b"DescendantFonts").unwrap().as_array().unwrap()[0].as_reference().unwrap();
+        doc.get_object_mut(cid).unwrap().as_dict_mut().unwrap().remove(b"FontDescriptor");
+        let map = doc.add_object(Stream::new(Dictionary::new(), format!("/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+            1 begincodespacerange <00000000> <ffffffff> endcodespacerange\n\
+            1 beginbfrange <00000000> <{:08x}> <0000> endbfrange\nendcmap\n", codes - 1).into_bytes()));
+        doc.get_object_mut(font).unwrap().as_dict_mut().unwrap().set("ToUnicode", map);
+        font
+    }
+
+    // FORK P16: what page `n` panicked with, read within `budget`.
+    fn panic_of<'a>(doc: &'a Document, fonts: &mut FontCache<'a>, n: u32, budget: u64) -> String {
+        let id = doc.get_pages()[&n];
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            output_doc_page_id(doc, &mut PlainTextOutput::new(&mut String::new()), n, id, budget, fonts)
+        }));
+        let payload = caught.err().expect("the page panics");
+        payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string())).unwrap()
+    }
+
+    // FORK P16: a book of 17 pages whose every page sets a font whose build
+    // panics at its end, after nearly a page's budget of work: the first page
+    // builds it and panics with the build's own panic; every later page is
+    // lost at once, nothing built.
+    fn built_once_then_lost(doc: &Document, why: &str) {
+        let mut fonts = FontCache::new(doc);
+        let start = std::time::Instant::now();
+        let first = panic_of(doc, &mut fonts, 1, 2_000_000);
+        let build = start.elapsed();
+        assert!(first.contains(why), "{:?}", first);
+        // A build of the font spends its map's 1,990,000 units.
+        let mut builds = (last_page_work() >= 1_990_000) as u32;
+        let mut times = Vec::new();
+        for n in 2..=17 {
+            let start = std::time::Instant::now();
+            assert_eq!(page(doc, &mut fonts, n, 2_000_000), None, "page {}", n);
+            times.push(start.elapsed());
+            builds += (last_page_work() >= 1_990_000) as u32;
+            assert!(last_page_work() < 1_000, "page {}: {}", n, last_page_work());
+        }
+        assert_eq!(builds, 1);
+        // Each later page in a moment beside the build, by the middle of
+        // their times.
+        assert!(middle(times) < build / 100, "{:?}", build);
+    }
+
+    #[test]
+    fn a_font_whose_build_panicked_is_not_built_again() {
+        let doc = document(|doc| { let f = dying(doc, 1_990_000); (0..17).map(|_| drawn_in(&[f])).collect() });
+        built_once_then_lost(&doc, "left == right");
+    }
+
+    #[test]
+    fn a_type0_font_whose_build_panicked_is_not_built_again() {
+        let doc = document(|doc| { let f = dying_type0(doc, 1_990_000); (0..17).map(|_| drawn_in(&[f])).collect() });
+        built_once_then_lost(&doc, "required");
+    }
+
+    // FORK P16: a build the page's budget cut short, the page having spent
+    // its budget first, is no build that panicked: the next page builds the
+    // font.
+    #[test]
+    fn a_font_whose_build_the_budget_cut_is_built_on_the_next_page() {
+        let doc = document(|doc| {
+            let f = font(doc, map('x'));
+            vec![([&b"0 0 m ".repeat(900)[..], DRAW_A].concat(), f1(f)), (DRAW_A.to_vec(), f1(f))]
+        });
+        let mut fonts = FontCache::new(&doc);
+        assert_eq!(page(&doc, &mut fonts, 1, 1_000), None);
+        assert_eq!(last_page_work(), 1_000);
+        assert_eq!(page(&doc, &mut fonts, 2, 1_000).as_deref(), Some("x"));
+        assert_eq!(fonts.fonts.len(), 1);
+    }
+
+    // FORK P16: where no budget is set, output_doc panics at the font as
+    // upstream does, with the build's own panic.
+    #[test]
+    fn with_no_budget_set_a_font_whose_build_panics_panics_as_upstream() {
+        let doc = document(|doc| { let f = dying(doc, 1_000); (0..3).map(|_| drawn_in(&[f])).collect() });
+        let caught = catch_unwind(AssertUnwindSafe(|| output_doc(&doc, &mut PlainTextOutput::new(&mut String::new()))));
+        let payload = caught.err().expect("output_doc panics");
+        assert!(payload.downcast_ref::<String>().map_or(false, |m| m.contains("left == right")));
     }
 }
