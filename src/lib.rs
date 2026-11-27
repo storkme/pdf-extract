@@ -1355,20 +1355,39 @@ fn charge_parts(parts: u64) {
 
 // FORK P6: a page's budget, set for as long as this lives; dropped, by a
 // return or by a panic unwinding past it, no budget is set.
-struct WorkBudget;
+struct WorkBudget(u64); // FORK P15: the units it was set with
 
 impl WorkBudget {
     fn set(units: u64) -> WorkBudget {
         WORK_LEFT.with(|left| left.set(Some(units)));
         PARTS.with(|p| p.set(0)); // FORK P14
-        WorkBudget
+        WorkBudget(units) // FORK P15
     }
 }
 
 impl Drop for WorkBudget {
     fn drop(&mut self) {
+        let left = WORK_LEFT.with(|left| left.get()).unwrap_or(0); // FORK P15
+        LAST_WORK.with(|work| work.set(self.0.saturating_sub(left))); // FORK P15
         WORK_LEFT.with(|left| left.set(None));
     }
+}
+
+// FORK P15: what the page whose budget was last dropped on this thread spent
+// of it (last_page_work)
+thread_local! {
+    static LAST_WORK: std::cell::Cell<u64> = std::cell::Cell::new(0);
+}
+
+/// FORK P15: the units of work the page last read on this thread by
+/// [`output_doc_page_id`] spent of the budget it was given: the budget less
+/// what was left when the call returned or its panic unwound out of it, so
+/// that a page that ended at its budget spent all of it. 0 on a thread that
+/// has read no page. A caller that keeps a budget for a whole file reads it
+/// after each page, on the thread that read the page, after the call
+/// returns or after catching its panic, and before the next page.
+pub fn last_page_work() -> u64 {
+    LAST_WORK.with(|work| work.get())
 }
 
 // FORK P8: how deep the two font parsers' grammars may nest. A literal
@@ -3370,5 +3389,46 @@ mod font_cache_tests {
         let places = (2 * (WIDTHS / 15 - WIDTHS / 16) / 16) as u64;
         assert!(fifteens.abs_diff(sixteens) <= places + 2, "{} {} {}", fifteens, sixteens, places);
         assert!(sixteens >= (WIDTHS / 16) as u64, "{}", sixteens);
+    }
+
+    // FORK P15: what each page spent of its budget, read by its caller after
+    // the page returned or panicked, each page its own.
+    #[test]
+    fn a_caller_reads_what_each_page_spent() {
+        // On a thread that has read no page: nothing.
+        assert_eq!(std::thread::spawn(last_page_work).join().unwrap(), 0);
+        let doc = document(|doc| {
+            let f = font(doc, map('x'));
+            let mut bad = Dictionary::new();
+            bad.set("Type", "Font");
+            bad.set("Subtype", "Type1");
+            bad.set("BaseFont", "Kit");
+            bad.set("Encoding", "NoSuchEncoding");
+            let bad = doc.add_object(bad);
+            vec![
+                (DRAW_A.to_vec(), f1(f)),
+                ([DRAW_A, b" "].concat().repeat(20), f1(f)),
+                (DRAW_A.to_vec(), f1(bad)),
+            ]
+        });
+        // What each page costs, measured as the budget's charges, its fonts
+        // as the caller's cache will have them.
+        let mut measured = FontCache::new(&doc);
+        let (first, second) = (charged(&doc, &mut measured, 1), charged(&doc, &mut measured, 2));
+        assert!(first != second);
+        let mut fonts = FontCache::new(&doc);
+        // A page that reads, then the next: each reports its own.
+        assert_eq!(page(&doc, &mut fonts, 1, 2_000_000).as_deref(), Some("x"));
+        assert_eq!(last_page_work(), first);
+        assert!(page(&doc, &mut fonts, 2, 2_000_000).is_some());
+        assert_eq!(last_page_work(), second);
+        // A page that ends at its budget spent all of it.
+        assert_eq!(page(&doc, &mut FontCache::new(&doc), 1, 50), None);
+        assert_eq!(last_page_work(), 50);
+        // A page that panics part way, its font's build failing: what it
+        // spent until then, the build's start among it.
+        assert_eq!(page(&doc, &mut fonts, 3, 2_000_000), None);
+        let spent = last_page_work();
+        assert!(spent >= 100 && spent < 2_000_000, "{}", spent);
     }
 }
