@@ -1803,11 +1803,35 @@ struct Processor<'a, 'f> {
     fonts: &'f mut FontCache<'a>, // FORK P10: the document's
     page_fonts: HashMap<*const Dictionary, Rc<dyn PdfFont + 'a>>, // FORK P10: the page's, by their dictionaries
     form_depth: u32, // FORK P2
+    drawers: Vec<&'a Dictionary>, // FORK P11: the resources of what drew the stream being read, the page's first
 }
 
 impl<'a, 'f> Processor<'a, 'f> {
     fn new(fonts: &'f mut FontCache<'a>) -> Processor<'a, 'f> {
-        Processor { fonts, page_fonts: HashMap::new(), form_depth: 0 }
+        Processor { fonts, page_fonts: HashMap::new(), form_depth: 0, drawers: Vec::new() } // FORK P11
+    }
+
+    // FORK P11: the /Font dictionary that holds `name`, for a stream whose
+    // resources are `resources`: their own, or where they have none or it
+    // lacks the name, that of the nearest stream that drew this one, out to
+    // the page's, as viewers look a font up. A form's resources should hold
+    // every font its content sets, and some producers leave out one its page
+    // holds, a page which read before P10 and was lost after it. Each
+    // dictionary looked in past the stream's own costs a unit, and there are
+    // at most 32 (P2). Where none holds the name, the stream's own /Font, as
+    // before: the page panics at the name, or at /Font where there is none.
+    fn font_dictionary(&self, doc: &'a Document, resources: &'a Dictionary, name: &[u8]) -> &'a Dictionary {
+        let holding = |resources: &'a Dictionary| maybe_get::<&'a Dictionary>(doc, resources, b"Font").filter(|fonts| fonts.has(name));
+        if let Some(fonts) = holding(resources) {
+            return fonts;
+        }
+        for drawer in self.drawers.iter().rev() {
+            charge_work(1);
+            if let Some(fonts) = holding(drawer) {
+                return fonts;
+            }
+        }
+        get(doc, resources, b"Font")
     }
 
     // FORK P10: the font `name` names in `fonts`, a resource dictionary's
@@ -1961,8 +1985,8 @@ impl<'a, 'f> Processor<'a, 'f> {
                     gs.ts.leading = as_num(&operation.operands[0]);
                 }
                 "Tf" => {
-                    let fonts: &Dictionary = get(&doc, resources, b"Font");
                     let name = operation.operands[0].as_name().unwrap();
+                    let fonts = self.font_dictionary(doc, resources, name); // FORK P11
                     let font = self.font(doc, fonts, name); // FORK P10
                     {
                         /*let file = font.get_descriptor().and_then(|desc| desc.get_file());
@@ -2135,11 +2159,13 @@ impl<'a, 'f> Processor<'a, 'f> {
                     if xf.dict.get(b"Subtype").and_then(|s| s.as_name()).map(|s| s != b"Form").unwrap_or(false) { continue; }
                     // FORK P2: bound the nesting of forms, so a form that draws itself ends
                     if self.form_depth >= 32 { continue; }
+                    self.drawers.push(resources); // FORK P11: where the form's own resources lack a font
                     let resources = maybe_get_obj(&doc, &xf.dict, b"Resources").and_then(|n| n.as_dict().ok()).unwrap_or(resources);
                     let contents = get_contents(xf);
                     self.form_depth += 1;
                     let r = self.process_stream(&doc, contents, resources, &media_box, output, page_num);
                     self.form_depth -= 1;
+                    self.drawers.pop(); // FORK P11
                     r?;
                 }
                 _ => { dlog!("unknown operation {:?}", operation); }
@@ -2865,6 +2891,100 @@ mod font_cache_tests {
         assert_eq!(page(&doc, &mut fonts, 2, 2_000_000).as_deref(), Some("y"));
         let third = page(&doc, &mut fonts, 3, 2_000_000).unwrap();
         assert!(third.contains('x') && third.contains('y'), "{:?}", third);
+    }
+
+    // FORK P11: a form whose content is `content`, its own resources
+    // `resources` where it has any.
+    fn form(doc: &mut Document, resources: Option<Dictionary>, content: &[u8]) -> ObjectId {
+        let mut form = Dictionary::new();
+        form.set("Type", "XObject");
+        form.set("Subtype", "Form");
+        form.set("BBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+        if let Some(resources) = resources {
+            form.set("Resources", resources);
+        }
+        doc.add_object(Stream::new(form, content.to_vec()))
+    }
+
+    // FORK P11: `resources` with form `id` as its /Fm1.
+    fn drawing(mut resources: Dictionary, id: ObjectId) -> Dictionary {
+        let mut forms = Dictionary::new();
+        forms.set("Fm1", id);
+        resources.set("XObject", forms);
+        resources
+    }
+
+    // FORK P11: resources whose /Font is `fonts`.
+    fn with_fonts(fonts: Dictionary) -> Dictionary {
+        let mut resources = Dictionary::new();
+        resources.set("Font", fonts);
+        resources
+    }
+
+    // FORK P11: `A` drawn in /F1, then the form /Fm1 drawn.
+    const DRAW_A_AND_FM1: &[u8] = b"BT /F1 12 Tf 72 720 Td (A) Tj ET /Fm1 Do";
+
+    // FORK P11: a form whose own resources lack the font its content sets,
+    // as some producers write them, reads by the font of what drew it, as
+    // viewers read it; a form whose own resources hold the name reads by
+    // its own font (P10), whatever its page holds.
+    #[test]
+    fn a_form_whose_resources_lack_its_font_reads_by_what_drew_it() {
+        let doc = document(|doc| {
+            let (x, y) = (font(doc, map('x')), font(doc, map('y')));
+            let mut only_f2 = Dictionary::new();
+            only_f2.set("F2", y);
+            let mut own_f1 = Dictionary::new();
+            own_f1.set("F1", y);
+            vec![
+                Some(with_fonts(only_f2)),       // its /Font another name alone
+                Some(with_fonts(Dictionary::new())), // its /Font empty
+                Some(Dictionary::new()),         // no /Font at all
+                None,                            // no resources at all
+                Some(with_fonts(own_f1)),        // its own /F1, another font
+            ].into_iter().map(|resources| {
+                let fm = form(doc, resources, DRAW_A);
+                (DRAW_A_AND_FM1.to_vec(), drawing(f1(x), fm))
+            }).collect()
+        });
+        let mut fonts = FontCache::new(&doc);
+        for n in 1..=4 {
+            let text = page(&doc, &mut fonts, n, 2_000_000);
+            assert_eq!(text.as_deref().map(|t| t.matches('x').count()), Some(2), "page {}: {:?}", n, text);
+        }
+        let own = page(&doc, &mut fonts, 5, 2_000_000).unwrap();
+        assert!(own.contains('x') && own.contains('y'), "{:?}", own);
+    }
+
+    // FORK P11: a form drawn by a form looks outward through both, and
+    // takes the nearest that holds the name; where none does, the page is
+    // lost as before.
+    #[test]
+    fn a_form_in_a_form_looks_outward_to_the_page() {
+        let doc = document(|doc| {
+            let (x, y) = (font(doc, map('x')), font(doc, map('y')));
+            let mut only_f2 = Dictionary::new();
+            only_f2.set("F2", y);
+            let mut own_f1 = Dictionary::new();
+            own_f1.set("F1", y);
+            // The inner form lacks /F1 on every page; the outer lacks it on
+            // the first, holds its own on the second.
+            let inner = form(doc, Some(with_fonts(Dictionary::new())), DRAW_A);
+            let lacking = form(doc, Some(drawing(with_fonts(only_f2.clone()), inner)), b"/Fm1 Do");
+            let holding = form(doc, Some(drawing(with_fonts(own_f1), inner)), b"/Fm1 Do");
+            let nowhere = form(doc, Some(drawing(with_fonts(only_f2.clone()), inner)), b"/Fm1 Do");
+            vec![
+                (DRAW_A_AND_FM1.to_vec(), drawing(f1(x), lacking)),
+                (DRAW_A_AND_FM1.to_vec(), drawing(f1(x), holding)),
+                (b"/Fm1 Do".to_vec(), drawing(with_fonts(only_f2), nowhere)),
+            ]
+        });
+        let mut fonts = FontCache::new(&doc);
+        let first = page(&doc, &mut fonts, 1, 2_000_000);
+        assert_eq!(first.as_deref().map(|t| t.matches('x').count()), Some(2), "{:?}", first);
+        let second = page(&doc, &mut fonts, 2, 2_000_000).unwrap();
+        assert!(second.contains('x') && second.contains('y'), "{:?}", second);
+        assert_eq!(page(&doc, &mut fonts, 3, 2_000_000), None);
     }
 
     #[test]
