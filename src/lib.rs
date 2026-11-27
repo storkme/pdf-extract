@@ -3025,4 +3025,83 @@ mod font_cache_tests {
         }
         assert!(most > 1 && fonts.fonts.len() < most, "{} {}", most, fonts.fonts.len());
     }
+
+    // FORK P12: a Type1 font of no standard name whose program is `program`,
+    // with no /Encoding of its own, so that it reads by its program's.
+    fn type1(doc: &mut Document, program: Vec<u8>) -> ObjectId {
+        let file = doc.add_object(Stream::new(Dictionary::new(), program));
+        let mut descriptor = Dictionary::new();
+        descriptor.set("Type", "FontDescriptor");
+        descriptor.set("FontName", "Kit");
+        descriptor.set("Flags", 4);
+        descriptor.set("FontFile", file);
+        let mut font = Dictionary::new();
+        font.set("Type", "Font");
+        font.set("Subtype", "Type1");
+        font.set("BaseFont", "Kit");
+        font.set("FontDescriptor", descriptor);
+        doc.add_object(font)
+    }
+
+    // FORK P12: a program's cleartext part as a font tool writes one, its
+    // encoding giving code `A` the glyph `B`, ending at `currentfile eexec`.
+    const CLEARTEXT: &[u8] = b"%!PS-AdobeFont-1.0: Kit 001.001\n11 dict begin\n\
+        /FontInfo 2 dict dup begin\n/FullName (Kit) readonly def\n/Weight (Regular) readonly def\nend readonly def\n\
+        /FontName /Kit def\n/PaintType 0 def\n/FontType 1 def\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def\n\
+        /Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\ndup 65 /B put\nreadonly def\n\
+        /FontBBox {0 0 1000 1000} readonly def\ncurrentdict end\ncurrentfile eexec\n";
+
+    // FORK P12: `len` bytes that look made at random, as an encrypted part does.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        (0..len).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 24) as u8 }).collect()
+    }
+
+    // FORK P12: a page that draws `A` in each of `fonts`, named /F1 on.
+    fn type1_page(fonts: Vec<ObjectId>) -> (Vec<u8>, Dictionary) {
+        let mut names = Dictionary::new();
+        let mut content = b"BT 72 720 Td".to_vec();
+        for (k, id) in fonts.into_iter().enumerate() {
+            names.set(format!("F{}", k + 1), id);
+            content.extend(format!(" /F{} 12 Tf (A) Tj", k + 1).into_bytes());
+        }
+        content.extend(b" ET");
+        (content, with_fonts(names))
+    }
+
+    // FORK P12: a page of ten Type1 fonts of 450 KB each, most of each the
+    // encrypted part its parser never reads, was charged half a unit for
+    // each of their bytes, 2.3 million, and lost; it reads, in a moment.
+    #[test]
+    fn type1_programs_are_charged_for_their_cleartext_alone() {
+        let doc = document(|doc| {
+            let fonts = (0..10).map(|_| type1(doc, [CLEARTEXT, &noise(450 << 10)].concat())).collect();
+            vec![type1_page(fonts)]
+        });
+        let mut fonts = FontCache::new(&doc);
+        let start = std::time::Instant::now();
+        assert_eq!(page(&doc, &mut fonts, 1, 2_000_000).as_deref(), Some("BBBBBBBBBB"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
+    // FORK P12: megabytes the grammar can read after an early `eexec` are
+    // not read, nor charged; megabytes of it before `eexec` still are, and
+    // end the page at its budget before the grammar reads them.
+    #[test]
+    fn what_a_type1_program_holds_past_eexec_is_not_read() {
+        let tokens = b"1 2 add pop ".repeat((5 << 20) / 12);
+        let doc = document(|doc| {
+            let after = type1(doc, [CLEARTEXT, &tokens].concat());
+            let cut = CLEARTEXT.len() - b"currentfile eexec\n".len();
+            let before = type1(doc, [&CLEARTEXT[..cut], &tokens, b"currentfile eexec\n"].concat());
+            vec![type1_page(vec![after]), type1_page(vec![before])]
+        });
+        let mut fonts = FontCache::new(&doc);
+        let start = std::time::Instant::now();
+        assert_eq!(page(&doc, &mut fonts, 1, 2_000_000).as_deref(), Some("B"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        assert_eq!(page(&doc, &mut fonts, 2, 2_000_000), None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    }
 }

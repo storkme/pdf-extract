@@ -172,8 +172,42 @@ fn file() -> Parser<u8,Vec<Value>>
 }
 
 pub fn parse(input: &[u8]) -> Result<Vec<Value>, pom::Error> {
+    let input = cleartext(input); // FORK P12
     crate::charge_parsed(input.len()); // FORK P9
     file().parse(&mut DataInput::new(input))
+}
+
+// FORK P12: the cleartext part of a Type 1 font's program, which is all of
+// it the grammar is handed and charged for: up to and with its first
+// `eexec` token, or the whole program where there is none. In the format
+// the cleartext part ends with `currentfile eexec`, and "If the keyword
+// eexec appears, then the text following must be encrypted" (Adobe Type 1
+// Font Format, chapters 2 and 10); this parser does not decrypt it, so
+// nothing past `eexec` was ever the font's encoding to it, and it is most
+// of an embedded font's bytes, which P9 charged half a unit each though
+// the grammar stopped at the first it could not read. The token is looked
+// for as the grammar reads one: outside a comment and a literal string, not
+// a name (`/eexec`), not part of a longer word. The scan costs a few
+// nanoseconds a byte, less than the unit for 64 bytes their stream's
+// decoding was charged (P6).
+fn cleartext(input: &[u8]) -> &[u8] {
+    let delimits = |b: u8| b" \t\r\n\x0C\0()<>[]{}/%".contains(&b);
+    let mut strings = 0usize; // literal strings open, one within another
+    let mut i = 0;
+    while i < input.len() {
+        match input[i] {
+            b'\\' if strings > 0 => i += 1,
+            b'(' => strings += 1,
+            b')' if strings > 0 => strings -= 1,
+            b'%' if strings == 0 => while i + 1 < input.len() && !b"\r\n".contains(&input[i + 1]) { i += 1 },
+            b'e' if strings == 0 && input[i..].starts_with(b"eexec")
+                && (i == 0 || delimits(input[i - 1]) && input[i - 1] != b'/')
+                && input.get(i + 5).map_or(true, |&b| delimits(b)) => return &input[..i + 5],
+            _ => {}
+        }
+        i += 1;
+    }
+    input
 }
 
 
@@ -292,5 +326,51 @@ mod nesting_tests {
             font.extend(nested(b"{", b"}", 1_000_000));
             assert_eq!(get_encoding_map(&font).unwrap().get(&65), Some(&b"B".to_vec()));
         });
+    }
+}
+
+// FORK P12: what of a font's program is handed to the grammar: its
+// cleartext part, up to its first `eexec`.
+#[cfg(test)]
+mod cleartext_tests {
+    use super::*;
+
+    const HEAD: &[u8] = b"/Encoding 256 array\ndup 65 /B put\nreadonly def\n";
+
+    #[test]
+    fn the_program_is_read_up_to_its_first_eexec() {
+        for (tail, read) in vec![
+            (&b"currentfile eexec\n\x8f\x01\x99"[..], &b"currentfile eexec"[..]),
+            (b"currentfile eexec", b"currentfile eexec"),
+            (b"currentfile eexec\r\nd9d66f633b846a98 dup 66 /C put", b"currentfile eexec"),
+            (b"currentfile\teexec{dup 66 /C put}", b"currentfile\teexec"),
+            (b"currentfile eexec currentfile eexec", b"currentfile eexec"),
+            (b"(a string) eexec", b"(a string) eexec"),
+        ] {
+            let program = [HEAD, tail].concat();
+            assert_eq!(cleartext(&program), &[HEAD, read].concat()[..], "{:?}", String::from_utf8_lossy(tail));
+        }
+    }
+
+    #[test]
+    fn an_eexec_that_is_no_token_is_read_past() {
+        for tail in vec![
+            &b"% this font is encrypted by eexec\ndup 66 /C put"[..],
+            b"/Notice (made with eexec \\) and ( eexec )) readonly def",
+            b"/eexec 1 def",
+            b"/Weight (Regular) readonly def eexecute noeexec eexec2",
+            b"",
+        ] {
+            let program = [HEAD, tail].concat();
+            assert_eq!(cleartext(&program), &program[..], "{:?}", String::from_utf8_lossy(tail));
+        }
+    }
+
+    #[test]
+    fn the_encoding_read_is_the_cleartext_parts() {
+        let mut program = HEAD.to_vec();
+        program.extend(b"currentfile eexec\n/Encoding 256 array\ndup 66 /C put\nreadonly def\n");
+        let map = get_encoding_map(&program).unwrap();
+        assert_eq!((map.get(&65), map.get(&66)), (Some(&b"B".to_vec()), None));
     }
 }
