@@ -1087,7 +1087,7 @@ impl<'a> PdfFont for PdfCIDFont<'a> {
         // FORK P9: the scan below looks at each of the CMap's ranges, the
         // code space's up to four times, at about 0.5 ns a range: a unit
         // for each 1,024 it may look at
-        charge_work(((4 * self.encoding.codespace.len() + self.encoding.cid.len()) / 1024) as u64);
+        charge_scanned(4 * self.encoding.codespace.len() + self.encoding.cid.len()); // FORK P14
         let mut c = *iter.next()? as u32;
         let mut code = None;
         'outer: for width in 1..=4 {
@@ -1336,6 +1336,22 @@ fn charge_parsed(len: usize) {
     charge_work((len as u64).div_ceil(2));
 }
 
+// FORK P14: a unit for each 1,024 ranges a Type0 font's characters may
+// scan (PdfCIDFont::next_char). A character's scan was charged its ranges
+// over 1,024, rounded down, so that a scan of up to 1,023 ranges cost
+// nothing however many characters made it; what each falls short of a
+// unit is now carried to the next, on the reading's thread, from nothing
+// at each page's budget set.
+thread_local! {
+    static SCANNED: std::cell::Cell<u64> = std::cell::Cell::new(0);
+}
+
+fn charge_scanned(ranges: usize) {
+    let scanned = SCANNED.with(|s| s.get()) + ranges as u64;
+    SCANNED.with(|s| s.set(scanned % 1024));
+    charge_work(scanned / 1024);
+}
+
 // FORK P6: a page's budget, set for as long as this lives; dropped, by a
 // return or by a panic unwinding past it, no budget is set.
 struct WorkBudget;
@@ -1343,6 +1359,7 @@ struct WorkBudget;
 impl WorkBudget {
     fn set(units: u64) -> WorkBudget {
         WORK_LEFT.with(|left| left.set(Some(units)));
+        SCANNED.with(|s| s.set(0)); // FORK P14
         WorkBudget
     }
 }
@@ -3253,5 +3270,71 @@ mod font_cache_tests {
         let start = std::time::Instant::now();
         assert_eq!(page(&doc, &mut fonts, 2, u64::MAX), None);
         assert!(start.elapsed() < std::time::Duration::from_millis(100), "{:?}", start.elapsed());
+    }
+
+    // FORK P14: a Type0 font whose /Encoding is a CMap of `ranges` cid
+    // ranges, one to a block, the code 0x0041 in the last, so that a scan
+    // for it looks at every range; its map gives CID 0x41 the character `A`.
+    fn type0(doc: &mut Document, ranges: u32) -> ObjectId {
+        let mut cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+                         1 begincodespacerange <00000000> <FFFFFFFF> endcodespacerange\n".to_vec();
+        for k in 0..ranges - 1 {
+            cmap.extend(format!("1 begincidrange <{:08x}> <{:08x}> {} endcidrange\n", 0xf000 + k, 0xf000 + k, k).into_bytes());
+        }
+        cmap.extend(b"1 begincidrange <00000041> <00000041> 0 endcidrange\nendcmap\n");
+        let encoding = doc.add_object(Stream::new(Dictionary::new(), cmap));
+        let to_unicode = doc.add_object(Stream::new(Dictionary::new(), b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+            1 begincodespacerange <0000> <ffff> endcodespacerange\n1 beginbfchar <0041> <0041> endbfchar\nendcmap\n".to_vec()));
+        let mut descriptor = Dictionary::new();
+        descriptor.set("Type", "FontDescriptor");
+        descriptor.set("FontName", "Kit");
+        let mut cid = Dictionary::new();
+        cid.set("Type", "Font");
+        cid.set("Subtype", "CIDFontType0");
+        cid.set("BaseFont", "Kit");
+        cid.set("FontDescriptor", descriptor);
+        cid.set("DW", 1000);
+        let cid = doc.add_object(cid);
+        let mut font = Dictionary::new();
+        font.set("Type", "Font");
+        font.set("Subtype", "Type0");
+        font.set("BaseFont", "Kit");
+        font.set("Encoding", encoding);
+        font.set("DescendantFonts", vec![cid.into()]);
+        font.set("ToUnicode", to_unicode);
+        doc.add_object(font)
+    }
+
+    // FORK P14: what page `n` charges its budget, its fonts built before.
+    fn charged<'a>(doc: &'a Document, fonts: &mut FontCache<'a>, n: u32) -> u64 {
+        let id = doc.get_pages()[&n];
+        let _budget = WorkBudget::set(u64::MAX);
+        output_doc_inner(n, id, doc, fonts, &mut PlainTextOutput::new(&mut String::new())).unwrap();
+        u64::MAX - WORK_LEFT.with(|left| left.get()).unwrap()
+    }
+
+    // FORK P14: each character's scan of a Type0 font's ranges was charged
+    // a unit for each 1,024 ranges, rounded down, so that a scan of 1,019
+    // ranges cost nothing; what each scan falls short of a unit is carried
+    // to the next, and a page is charged a unit for each 1,024 ranges its
+    // characters scan.
+    #[test]
+    fn a_page_is_charged_for_each_range_its_characters_scan() {
+        const CHARS: u64 = 4096;
+        let doc = document(|doc| [1, 1019, 1023].iter().map(|&ranges| {
+            let font = type0(doc, ranges);
+            let content = [&b"BT /F1 12 Tf 72 720 Td ("[..], &b"\x00A".repeat(CHARS as usize), b") Tj ET"].concat();
+            (content, f1(font))
+        }).collect());
+        let mut fonts = FontCache::new(&doc);
+        for n in 1..=3 {
+            assert_eq!(page(&doc, &mut fonts, n, u64::MAX).map(|t| t.len()), Some(CHARS as usize));
+        }
+        let (one, most, more) = (charged(&doc, &mut fonts, 1), charged(&doc, &mut fonts, 2), charged(&doc, &mut fonts, 3));
+        // Each character scans 4 places of the code space's one range and
+        // its font's ranges: 5, 1,023 and 1,027 a character.
+        let within = |a: u64, b: u64, ranges: u64| (b - a).abs_diff(CHARS * ranges / 1024) <= 2;
+        assert!(within(one, most, 1023 - 5), "{} {} {}", one, most, more);
+        assert!(within(most, more, 1027 - 1023), "{} {} {}", one, most, more);
     }
 }
