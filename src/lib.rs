@@ -1050,9 +1050,17 @@ impl<'a> PdfCIDFont<'a> {
                     i += 2;
                 } else {
                     let c_first = w[i].as_i64().expect("first should be num");
-                    let c_last = w[i].as_i64().expect("last should be num");
-                    let c_width = as_num(&w[i]);
-                    for id in c_first..c_last {
+                    // FORK P18: the range's end and width from their own places, where both
+                    // were read from the first's, so that a range gave no CID its width; an
+                    // entry not of the form ends the array, as its end does
+                    let (Some(Ok(c_last)), Some(&c_width @ (Object::Integer(_) | Object::Real(_)))) = (w.get(i + 1).map(|o| o.as_i64()), w.get(i + 2)) else { break };
+                    let c_width = as_num(c_width);
+                    // FORK P18: its CIDs to its end, inclusive, within what a CID can be, 0 to
+                    // 65,535; a unit for each CID before it is filled, as a bfrange's code
+                    // (P9), as no item of the file stands for each
+                    let (c_first, c_last) = (c_first.max(0), c_last.min(65_535));
+                    charge_work((c_last - c_first + 1).max(0) as u64);
+                    for id in c_first..=c_last {
                         widths.insert(id as CharCode, c_width);
                     }
                     i += 3;
@@ -1867,7 +1875,8 @@ impl<'a> FontCache<'a> {
     // /Differences) weighs less than the 120 bytes lopdf's document already
     // holds for that item, whatever it is charged (16 widths a unit, P9 and
     // P14); every other entry is charged a unit or more (a bfrange's code, a
-    // unit each; an entry parsed, two bytes or more at half a unit each), for at
+    // unit each, and from P18 a /W range's CID; an entry parsed, two bytes or
+    // more at half a unit each), for at
     // most about 100 bytes of weight, 96 and its text. So one font weighs at
     // most about 200 MB beside its file's arrays at a budget of 2,000,000 units.
     // Since every font built is kept, a font built before and not held is one
@@ -3843,5 +3852,65 @@ mod font_cache_tests {
         // Each character's scan, and the one that finds the string's end.
         assert!((many - one).abs_diff((CHARS + 1) * 4 * 999 / 1024) <= 2, "{} {}", one, many);
         assert!(wide.abs_diff(one) <= 1, "{} {}", one, wide);
+    }
+
+    // FORK P18: the range form of a /W, `c_first c_last w`, was read with
+    // all three from the first's place, a range from a CID to itself, end
+    // excluded, and gave no CID its width: each fell back to the /DW.
+    #[test]
+    fn a_w_arrays_range_form_gives_each_cid_of_the_range_its_width() {
+        let mut doc = Document::with_version("1.5");
+        let w = vec![1.into(), 3.into(), 500.into(), 10.into(), vec![Object::from(600)].into(), 20.into(), 20.into(), Object::Real(250.5)];
+        let id = identity_type0(&mut doc, w);
+        let font = PdfCIDFont::new(&doc, doc.get_dictionary(id).unwrap());
+        let widths: Vec<f64> = [0, 1, 2, 3, 4, 10, 19, 20, 21].iter().map(|&cid| font.get_width(cid)).collect();
+        assert_eq!(widths, [1000., 500., 500., 500., 1000., 600., 1000., 250.5, 1000.]);
+    }
+
+    // FORK P18: and so its text. Two words of two letters in a font whose
+    // /W gives each letter 500 in the range form, the second word set by
+    // its own Td 4 points past where the first ends: with each letter
+    // taken at the /DW's 1000 the first word seemed to end past where the
+    // second begins, and the two read as one.
+    #[test]
+    fn words_set_apart_in_a_font_of_range_form_widths_read_apart() {
+        let doc = document(|doc| {
+            let font = identity_type0(doc, vec![1.into(), 4.into(), 500.into()]);
+            vec![(b"BT /F1 10 Tf 72 720 Td <00010002> Tj 14 0 Td <00030004> Tj ET".to_vec(), f1(font))]
+        });
+        assert_eq!(page(&doc, &mut FontCache::new(&doc), 1, 2_000_000).as_deref(), Some("ab cd"));
+    }
+
+    // FORK P18: a range fills an entry for each CID in it from three of the
+    // file's items, so it is charged as a bfrange's code is (P9), a unit
+    // for each CID, before any is filled: a range of 60,000 costs about
+    // 60,000. Its CIDs are those a CID can be, 0 to 65,535, so that a range
+    // to 4,294,967,295, or from i64::MIN to i64::MAX, fills and costs
+    // 65,536 and its page reads, where it would have asked for four
+    // thousand million units and ended its page at the budget. A range
+    // whose end is before its start fills nothing and costs nothing, and
+    // the range's end is the last CID in it.
+    #[test]
+    fn a_w_arrays_range_form_is_charged_for_each_cid_before_it_is_filled() {
+        let draw = b"BT /F1 10 Tf 72 720 Td <0001> Tj ET".to_vec();
+        let doc = document(|doc| vec![
+            vec![1.into(), vec![Object::from(500)].into()],
+            vec![1.into(), 60_000.into(), 500.into()],
+            vec![5.into(), 1.into(), 500.into()],
+            vec![0.into(), 4_294_967_295i64.into(), 500.into()],
+            vec![i64::MIN.into(), i64::MAX.into(), 500.into()],
+        ].into_iter().map(|w| (draw.clone(), f1(identity_type0(doc, w)))).collect());
+        let charges: Vec<u64> = (1..=5).map(|n| charged(&doc, &mut FontCache::new(&doc), n)).collect();
+        let one = charges[0];
+        assert!((charges[1] - one).abs_diff(60_000) <= 2, "{:?}", charges);
+        assert!(charges[2].abs_diff(one) <= 2, "{:?}", charges);
+        assert!((charges[3] - one).abs_diff(65_536) <= 2 && (charges[4] - one).abs_diff(65_536) <= 2, "{:?}", charges);
+        for n in [4, 5] {
+            assert_eq!(page(&doc, &mut FontCache::new(&doc), n, 2_000_000).as_deref(), Some("a"));
+        }
+        let mut doc = Document::with_version("1.5");
+        let id = identity_type0(&mut doc, vec![1.into(), 4_294_967_295i64.into(), 500.into()]);
+        let font = PdfCIDFont::new(&doc, doc.get_dictionary(id).unwrap());
+        assert_eq!((font.widths.len(), font.widths.get(&1), font.widths.get(&65_535), font.widths.get(&65_536)), (65_535, Some(&500.), Some(&500.), None));
     }
 }
