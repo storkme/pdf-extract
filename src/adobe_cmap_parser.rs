@@ -265,8 +265,13 @@ fn as_code_range(start_chars: &Vec<u8>, end_chars: &Vec<u8>) -> CodeRange {
         start = (start << 8) | (start_chars[i] as u32);
         end = (end << 8) | (end_chars[i] as u32);
     }
-    let width = start_chars.len() as u32 / 2;
+    let width = start_chars.len() as u32; // FORK P17: its bytes, which its hex strings hold as bytes, where it took half of them
     CodeRange { start, end, width }
+}
+
+// FORK P17: the hex string `v` holds, if it is one
+fn hex(v: Option<&Value>) -> Option<&Vec<u8>> {
+    if let Some(Value::LiteralString(s)) = v { Some(s) } else { None }
 }
 
 #[derive(Debug)]
@@ -274,6 +279,18 @@ pub struct CodeRange {
     pub width: u32,
     pub start: u32,
     pub end: u32,
+}
+
+impl CodeRange {
+    // FORK P17: whether `code`, of `width` bytes, is in the range by the
+    // format's rule, each of its bytes between the bounds' bytes in the same
+    // place, so that <8140> <9ffc> holds 0x9f40 and not 0x81ff
+    pub fn holds(&self, code: u32) -> bool {
+        (0..self.width).all(|k| {
+            let byte = |v: u32| (v >> (8 * k)) & 0xff;
+            byte(self.start) <= byte(code) && byte(code) <= byte(self.end)
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -299,28 +316,35 @@ pub fn get_byte_mapping(input: &[u8]) -> Result<ByteMapping, &'static str> {
         match lexed[i] {
             Value::Operator(ref o) => {
                 match o.as_ref() {
+                    // FORK P17: in both blocks an entry not of the block's form, or past
+                    // the input's end, ends the block, where it failed the whole map, and
+                    // what follows is read on from there; a count missing, before the
+                    // input's first value too, fails it as before
                     "begincodespacerange" => {
-                        let count = if let &Value::Integer(ref c) = &lexed[i-1] { Ok(*c) } else { Err("begincodespacerange exected int") }?;
+                        let count = if let Some(&Value::Integer(c)) = i.checked_sub(1).and_then(|j| lexed.get(j)) { Ok(c) } else { Err("begincodespacerange exected int") }?; // FORK P17
                         i += 1;
                         for _ in 0..count {
-                            let start = if let &Value::LiteralString(ref s) = &lexed[i] { Ok(s) } else { Err("begincodespacerange exected hexstring") }?;
-                            let end = if let &Value::LiteralString(ref s) = &lexed[i+1] { Ok(s) } else { Err("begincodespacerange exected hexstring") }?;
-                            result.codespace.push(as_code_range(start, end));
+                            let (Some(start), Some(end)) = (hex(lexed.get(i)), hex(lexed.get(i + 1))) else { break }; // FORK P17
+                            // FORK P17: a range whose bounds differ in length, where it panicked,
+                            // or are of no bytes or past 4, holds no code and is not kept
+                            if start.len() == end.len() && (1..=4).contains(&start.len()) {
+                                result.codespace.push(as_code_range(start, end));
+                            }
                             i += 2;
                         }
-                        i += 1;
                     }
                     "begincidrange" => {
-                        let count = if let &Value::Integer(ref c) = &lexed[i-1] { Ok(*c) } else { Err("begincidrange exected int") }?;
+                        let count = if let Some(&Value::Integer(c)) = i.checked_sub(1).and_then(|j| lexed.get(j)) { Ok(c) } else { Err("begincidrange exected int") }?; // FORK P17
                         i += 1;
                         for _ in 0..count {
-                            let start = if let &Value::LiteralString(ref s) = &lexed[i] { Ok(s) } else { Err("begincidrange exected hexstring") }?;
-                            let end = if let &Value::LiteralString(ref s) = &lexed[i+1] { Ok(s) } else { Err("begincidrange exected hexstring") }?;
-                            let offset = if let &Value::Integer(ref s) = &lexed[i+2] { Ok(s) } else { Err("begincidrange exected int") }?;
-                            result.cid.push(CIDRange { src_code_lo: as_code(start), src_code_hi: as_code(end), dst_CID_lo: *offset as u32 });
-                            i += 2;
+                            let (Some(start), Some(end), Some(&Value::Integer(first))) = (hex(lexed.get(i)), hex(lexed.get(i + 1)), lexed.get(i + 2)) else { break }; // FORK P17
+                            // FORK P17: a range whose first CID is no u32, which was cut to one,
+                            // maps no code and is not kept
+                            if (0..=u32::MAX as i64).contains(&first) {
+                                result.cid.push(CIDRange { src_code_lo: as_code(start), src_code_hi: as_code(end), dst_CID_lo: first as u32 });
+                            }
+                            i += 3; // FORK P17: three values a range, where it stepped two and failed at a block's second
                         }
-                        i += 1;
                     }
                     _ => { i += 1; }
                 }
@@ -391,5 +415,90 @@ mod tests {
             assert_eq!(parse(&cmap).unwrap().len(), 5);
             assert_eq!(get_unicode_map(&cmap).unwrap().get(&0x41), Some(&vec![0, 0x42]));
         });
+    }
+
+    fn cid_ranges(cmap: &[u8]) -> Vec<(u32, u32, u32)> {
+        get_byte_mapping(cmap).unwrap().cid.iter().map(|r| (r.src_code_lo, r.src_code_hi, r.dst_CID_lo)).collect()
+    }
+
+    fn code_spaces(cmap: &[u8]) -> Vec<(u32, u32, u32)> {
+        get_byte_mapping(cmap).unwrap().codespace.iter().map(|r| (r.start, r.end, r.width)).collect()
+    }
+
+    // FORK P17: each range of a begincidrange block is three values, its
+    // first and last codes and its first CID; the block was read two to a
+    // range, so that a block of two ranges or more failed at its second.
+    #[test]
+    fn every_range_of_a_cidrange_block_is_read() {
+        assert_eq!(cid_ranges(b"1 begincodespacerange <0000> <ffff> endcodespacerange\n\
+                                3 begincidrange <0000> <00ff> 0 <0100> <01ff> 500 <0300> <0300> 7 endcidrange\n"),
+                   [(0, 0xff, 0), (0x100, 0x1ff, 500), (0x300, 0x300, 7)]);
+    }
+
+    // FORK P17: a code space's width is the bytes of its codes, which its
+    // hex strings hold as bytes, not as digits; it was taken as half of
+    // them, so that two-byte codes were read a byte at a time and one-byte
+    // codes not at all.
+    #[test]
+    fn a_code_spaces_width_is_the_bytes_of_its_codes() {
+        assert_eq!(code_spaces(b"3 begincodespacerange <00> <80> <8140> <9ffc> <a0a0a0> <a0ffff> endcodespacerange\n"),
+                   [(0, 0x80, 1), (0x8140, 0x9ffc, 2), (0xa0a0a0, 0xa0ffff, 3)]);
+    }
+
+    // FORK P17: a code is in a code space range by the format's rule, each
+    // of its bytes between the bounds' bytes in its place, not by its value
+    // between theirs.
+    #[test]
+    fn a_code_space_range_holds_a_code_byte_by_byte() {
+        let range = CodeRange { start: 0x8140, end: 0x9ffc, width: 2 };
+        let held: Vec<bool> = [0x8140, 0x9ffc, 0x9f40, 0x8a7e, 0x81ff, 0x8200, 0x813f, 0xa040].iter().map(|&c| range.holds(c)).collect();
+        assert_eq!(held, [true, true, true, true, false, false, false, false]);
+    }
+
+    // FORK P17: a block whose entries end before its count, at its end
+    // operator or at the input's end, keeps the entries it has, where the
+    // whole map failed; what follows it is read on.
+    #[test]
+    fn a_block_cut_short_keeps_the_entries_it_has() {
+        assert_eq!(cid_ranges(b"3 begincidrange <0000> <00ff> 0 <0100> <01ff> 500 endcidrange\n1 begincidrange <0300> <0300> 7 endcidrange\n"),
+                   [(0, 0xff, 0), (0x100, 0x1ff, 500), (0x300, 0x300, 7)]);
+        assert_eq!(cid_ranges(b"2 begincidrange <0000> <00ff> 0 <0100>"), [(0, 0xff, 0)]);
+        assert_eq!(cid_ranges(b"2 begincidrange <0000> <00ff> 0 <0100> <01ff>"), [(0, 0xff, 0)]);
+        assert_eq!(code_spaces(b"4 begincodespacerange <00> <80> endcodespacerange\n"), [(0, 0x80, 1)]);
+        assert_eq!(code_spaces(b"2 begincodespacerange <00> <80> <81>"), [(0, 0x80, 1)]);
+    }
+
+    // FORK P17: a block of no entries, or a count below none, reads as no
+    // ranges.
+    #[test]
+    fn an_empty_block_reads_as_no_ranges() {
+        let mapping = get_byte_mapping(b"0 begincodespacerange endcodespacerange\n0 begincidrange endcidrange\n-5 begincidrange <00> <ff> 0 endcidrange\n").unwrap();
+        assert_eq!((mapping.codespace.len(), mapping.cid.len()), (0, 0));
+    }
+
+    // FORK P17: a code space range of no bytes, or of more than four, which
+    // no code can match, or whose bounds differ in length, which panicked,
+    // is not kept, and the others are.
+    #[test]
+    fn a_code_space_range_no_code_can_match_is_not_kept() {
+        assert_eq!(code_spaces(b"4 begincodespacerange <> <> <0000000000> <ffffffffff> <00> <ffff> <0000> <ffff> endcodespacerange\n"),
+                   [(0, 0xffff, 2)]);
+    }
+
+    // FORK P17: a cid range whose first CID is not a u32, which was cut to
+    // one, -1 to 4,294,967,295, is not kept; a range whose last code is
+    // before its first is kept and holds no code.
+    #[test]
+    fn a_cid_range_whose_first_cid_is_no_u32_is_not_kept() {
+        assert_eq!(cid_ranges(b"4 begincidrange <0000> <00ff> -1 <0100> <01ff> 4294967296 <0200> <02ff> 4294967295 <0305> <0300> 9 endcidrange\n"),
+                   [(0x200, 0x2ff, u32::MAX), (0x305, 0x300, 9)]);
+    }
+
+    // FORK P17: a block with no count before it, at the input's first
+    // value, fails the map as a missing count does, where it panicked.
+    #[test]
+    fn a_block_at_the_first_value_fails_as_one_with_no_count() {
+        assert!(get_byte_mapping(b"begincidrange <00> <ff> 0 endcidrange\n").is_err());
+        assert!(get_byte_mapping(b"begincodespacerange <00> <ff> endcodespacerange\n").is_err());
     }
 }

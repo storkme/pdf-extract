@@ -1061,10 +1061,25 @@ impl<'a> PdfCIDFont<'a> {
         }
         PdfCIDFont{doc, font, widths, to_unicode: unicode_map, encoding, default_width: Some(default_width as f64) }
     }
+
+    // FORK P17: the CID of `code`, by the first of the CMap's cid ranges
+    // that holds it, the range's first CID and on, first + (code - lo),
+    // where it was code + first; CID 0 where none holds it, as the format
+    // maps such a code, or where its CID would pass a u32: such a range
+    // refuses its codes past that point, rather than giving them all one
+    // CID that is no glyph's
+    fn cid(&self, code: CharCode) -> CharCode {
+        charge_parts(self.encoding.cid.len() as u64); // FORK P14: a part for each range, with the scan from next_char
+        self.encoding.cid.iter()
+            .filter(|range| range.src_code_lo <= code && code <= range.src_code_hi)
+            .find_map(|range| range.dst_CID_lo.checked_add(code - range.src_code_lo))
+            .unwrap_or(0)
+    }
 }
 
 impl<'a> PdfFont for PdfCIDFont<'a> {
     fn get_width(&self, id: CharCode) -> f64 {
+        let id = self.cid(id); // FORK P17: a width is its CID's, `id` the code
         let width = self.widths.get(&id);
         if let Some(width) = width {
             dlog!("GetWidth {} -> {}", id, *width);
@@ -1087,12 +1102,12 @@ impl<'a> PdfFont for PdfCIDFont<'a> {
         // FORK P9: the scan below looks at each of the CMap's ranges, the
         // code space's up to four times, at about 0.5 ns a range: a unit
         // for each 1,024 it may look at
-        charge_parts((4 * self.encoding.codespace.len() + self.encoding.cid.len()) as u64); // FORK P14: a part for each range
+        charge_parts(4 * self.encoding.codespace.len() as u64); // FORK P14: a part for each range; FORK P17: the cid ranges' charged where they are scanned (cid)
         let mut c = *iter.next()? as u32;
         let mut code = None;
         'outer: for width in 1..=4 {
             for range in &self.encoding.codespace {
-                if c as u32 >= range.start && c as u32 <= range.end && range.width == width {
+                if range.width == width && range.holds(c) { // FORK P17: byte by byte, a range of its width
                     code = Some((c as u32, width));
                     break 'outer;
                 }
@@ -1100,13 +1115,14 @@ impl<'a> PdfFont for PdfCIDFont<'a> {
             let next = *iter.next()?;
             c = ((c as u32) << 8) | next as u32;
         }
+        // FORK P17: the code itself, where it was its CID: its text is the
+        // code's by /ToUnicode, which maps codes, and its width its CID's
+        // (get_width); a code no cid range maps is CID 0's, where it ended
+        // its string. A code no code space range holds ends its string as
+        // before: the format's substitute for it, by a partial match of its
+        // bytes, is not read
         let code = code?;
-        for range in &self.encoding.cid {
-            if code.0 >= range.src_code_lo && code.0 <= range.src_code_hi {
-                return Some((code.0 + range.dst_CID_lo, code.1 as u8));
-            }
-        }
-        None
+        Some((code.0, code.1 as u8))
     }
     fn decode_char(&self, char: CharCode) -> String {
         let s = self.to_unicode.as_ref().and_then(|x| x.get(&char));
@@ -3342,14 +3358,16 @@ mod font_cache_tests {
 
     // FORK P14: a Type0 font whose /Encoding is a CMap of `ranges` cid
     // ranges, one to a block, the code 0x0041 in the last, so that a scan
-    // for it looks at every range; its map gives CID 0x41 the character `A`.
+    // for it looks at every range; its map gives the code 0x0041 the
+    // character `A`. FORK P17: its codes two bytes, as the code space now
+    // says, where four-byte bounds were read as two.
     fn type0(doc: &mut Document, ranges: u32) -> ObjectId {
         let mut cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
-                         1 begincodespacerange <00000000> <FFFFFFFF> endcodespacerange\n".to_vec();
+                         1 begincodespacerange <0000> <FFFF> endcodespacerange\n".to_vec();
         for k in 0..ranges - 1 {
-            cmap.extend(format!("1 begincidrange <{:08x}> <{:08x}> {} endcidrange\n", 0xf000 + k, 0xf000 + k, k).into_bytes());
+            cmap.extend(format!("1 begincidrange <{:04x}> <{:04x}> {} endcidrange\n", 0xf000 + k, 0xf000 + k, k).into_bytes());
         }
-        cmap.extend(b"1 begincidrange <00000041> <00000041> 0 endcidrange\nendcmap\n");
+        cmap.extend(b"1 begincidrange <0041> <0041> 0 endcidrange\nendcmap\n");
         let encoding = doc.add_object(Stream::new(Dictionary::new(), cmap));
         let to_unicode = doc.add_object(Stream::new(Dictionary::new(), b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
             1 begincodespacerange <0000> <ffff> endcodespacerange\n1 beginbfchar <0041> <0041> endbfchar\nendcmap\n".to_vec()));
@@ -3579,5 +3597,251 @@ mod font_cache_tests {
         let caught = catch_unwind(AssertUnwindSafe(|| output_doc(&doc, &mut PlainTextOutput::new(&mut String::new()))));
         let payload = caught.err().expect("output_doc panics");
         assert!(payload.downcast_ref::<String>().map_or(false, |m| m.contains("left == right")));
+    }
+
+    // FORK P17: a Type0 font in Identity-H whose descendant's /W is `w` and
+    // its /DW 1000, its map giving the codes 1 to 4 the letters a to d and
+    // the code 0x4e2d the character it is.
+    fn identity_type0(doc: &mut Document, w: Vec<Object>) -> ObjectId {
+        let to_unicode = doc.add_object(Stream::new(Dictionary::new(), b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+            1 begincodespacerange <0000> <ffff> endcodespacerange\n1 beginbfrange <0001> <0004> <0061> endbfrange\n\
+            1 beginbfchar <4e2d> <4e2d> endbfchar\nendcmap\n".to_vec()));
+        let mut descriptor = Dictionary::new();
+        descriptor.set("Type", "FontDescriptor");
+        descriptor.set("FontName", "Kit");
+        let mut cid = Dictionary::new();
+        cid.set("Type", "Font");
+        cid.set("Subtype", "CIDFontType2");
+        cid.set("BaseFont", "Kit");
+        cid.set("FontDescriptor", descriptor);
+        cid.set("DW", 1000);
+        cid.set("W", w);
+        let cid = doc.add_object(cid);
+        let mut font = Dictionary::new();
+        font.set("Type", "Font");
+        font.set("Subtype", "Type0");
+        font.set("BaseFont", "Kit");
+        font.set("Encoding", "Identity-H");
+        font.set("DescendantFonts", vec![cid.into()]);
+        font.set("ToUnicode", to_unicode);
+        doc.add_object(font)
+    }
+
+    // FORK P17: Identity-H and Identity-V, which this change is not to
+    // touch, read as they did before it: the text by the code, which is
+    // the CID, a two-byte code at a time, the spaces where the widths of
+    // the array form of /W put them, and those of its range form, which
+    // every CID's width the /DW then (until P18), not changing them: a
+    // range-form letter is set beside the next by TJ, which moves from
+    // where it ends, whatever its width.
+    #[test]
+    fn identity_fonts_read_as_before() {
+        let w = || vec![1.into(), vec![Object::from(500), Object::from(500)].into(), 3.into(), 4.into(), 500.into(), 0x4e2d.into(), vec![Object::from(1000)].into()];
+        let content = b"BT /F1 10 Tf 72 720 Td <00010002> Tj 14 0 Td <00014e2d> Tj 0 -20 Td [<0003> -400 <0004>] TJ ET".to_vec();
+        let doc = document(|doc| ["Identity-H", "Identity-V"].iter().map(|&encoding| {
+            let font = identity_type0(doc, w());
+            doc.get_object_mut(font).unwrap().as_dict_mut().unwrap().set("Encoding", encoding);
+            (content.clone(), f1(font))
+        }).collect());
+        let mut fonts = FontCache::new(&doc);
+        for n in 1..=2 {
+            assert_eq!(page(&doc, &mut fonts, n, 2_000_000).as_deref(), Some("ab a\u{4e2d}\n\nc d"), "page {}", n);
+        }
+        let mut doc = Document::with_version("1.5");
+        let id = identity_type0(&mut doc, w());
+        let font = PdfCIDFont::new(&doc, doc.get_dictionary(id).unwrap());
+        let font: &dyn PdfFont = &font;
+        let read: Vec<_> = font.char_codes(b"\x00\x01\x4e\x2d\x00\x20").map(|(c, len)| (c, len, font.decode_char(c), font.get_width(c))).collect();
+        assert_eq!(read, [(1, 2, "a".to_string(), 500.), (0x4e2d, 2, "\u{4e2d}".to_string(), 1000.), (0x20, 2, "".to_string(), 1000.)]);
+    }
+
+    // FORK P17: a Type0 font whose /Encoding is a CMap of its own, `cmap`
+    // its code spaces and cid ranges, its /W `w`, and its map giving the
+    // codes 0x41, 0x0105, 0x8140 and 0xa1 the letters A, B and C and the
+    // half-width full stop, and the code 0x01f9, 505, an X, by which a
+    // text looked up by CID 505 would show.
+    fn own_cmap_type0(doc: &mut Document, cmap: &str, w: Vec<Object>) -> ObjectId {
+        let font = identity_type0(doc, w);
+        let encoding = doc.add_object(Stream::new(Dictionary::new(), format!("/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+            {}endcmap CMapName currentdict /CMap defineresource pop end end\n", cmap).into_bytes()));
+        let to_unicode = doc.add_object(Stream::new(Dictionary::new(), b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+            1 begincodespacerange <0000> <ffff> endcodespacerange\n\
+            5 beginbfchar <0041> <0041> <0105> <0042> <01f9> <0058> <8140> <0043> <a1> <ff61> endbfchar\nendcmap\n".to_vec()));
+        let dict = doc.get_object_mut(font).unwrap().as_dict_mut().unwrap();
+        dict.set("Encoding", encoding);
+        dict.set("ToUnicode", to_unicode);
+        font
+    }
+
+    const TWO_BYTES: &str = "1 begincodespacerange <0000> <ffff> endcodespacerange\n";
+
+    // FORK P17: the /W of the fonts below, CID 0 250, 65 600, 505 700.
+    fn own_w() -> Vec<Object> {
+        vec![0.into(), vec![Object::from(250)].into(), 65.into(), vec![Object::from(600)].into(), 505.into(), vec![Object::from(700)].into()]
+    }
+
+    // FORK P17: what font `id` of `doc` reads `bytes` as: each code's text
+    // and width, or the build's panic.
+    fn read_in(doc: &Document, id: ObjectId, bytes: &[u8]) -> Result<Vec<(String, f64)>, Option<String>> {
+        catch_unwind(AssertUnwindSafe(|| {
+            let font = PdfCIDFont::new(doc, doc.get_dictionary(id).unwrap());
+            let font: &dyn PdfFont = &font;
+            font.char_codes(bytes).map(|(c, _)| (font.decode_char(c), font.get_width(c))).collect::<Vec<_>>()
+        })).map_err(|e| e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())))
+    }
+
+    // FORK P17: font `cmap` with `own_w`, reading `bytes`.
+    fn own_read(cmap: &str, bytes: &[u8]) -> Result<Vec<(String, f64)>, Option<String>> {
+        let mut doc = Document::with_version("1.5");
+        let id = own_cmap_type0(&mut doc, cmap, own_w());
+        read_in(&doc, id, bytes)
+    }
+
+    // FORK P17: the page that draws `content` in font `cmap` with `own_w`.
+    fn own_page(cmap: &str, content: &[u8]) -> Option<String> {
+        let doc = document(|doc| vec![(content.to_vec(), f1(own_cmap_type0(doc, cmap, own_w())))]);
+        let text = page(&doc, &mut FontCache::new(&doc), 1, 2_000_000);
+        text
+    }
+
+    fn letters(of: &[(&str, f64)]) -> Result<Vec<(String, f64)>, Option<String>> {
+        Ok(of.iter().map(|&(s, w)| (s.to_string(), w)).collect())
+    }
+
+    // FORK P17, (a): a font whose CMap gives two cid ranges in one block
+    // was lost with every page that set it, the block read a value short
+    // at each range; its codes now read.
+    #[test]
+    fn a_cmap_of_two_ranges_in_a_block_reads() {
+        let cmap = format!("{}2 begincidrange <0000> <00ff> 0 <0100> <01ff> 500 endcidrange\n", TWO_BYTES);
+        assert_eq!(own_read(&cmap, b"\x00\x41\x01\x05"), letters(&[("A", 600.), ("B", 700.)]));
+        assert_eq!(own_page(&cmap, b"BT /F1 10 Tf 72 720 Td <00410105> Tj ET").as_deref(), Some("AB"));
+    }
+
+    // FORK P17, (b): a code in a cid range is the range's first CID and on,
+    // first + (code - lo); it was code + first, right only for a range from
+    // code 0. 0x0041 in <0040> <0041> 64 is CID 65 at 600, 0x0105 in
+    // <0104> <0106> 504 CID 505 at 700, each range its own block.
+    #[test]
+    fn a_code_in_a_cid_range_is_its_first_cid_and_on() {
+        let cmap = format!("{}1 begincidrange <0040> <0041> 64 endcidrange\n1 begincidrange <0104> <0106> 504 endcidrange\n", TWO_BYTES);
+        assert_eq!(own_read(&cmap, b"\x00\x41\x01\x05"), letters(&[("A", 600.), ("B", 700.)]));
+    }
+
+    // FORK P17, (c): a code space of two-byte codes reads two bytes a code;
+    // it read one, so that 0x0041 0x0105 were four codes, three of them no
+    // letter's.
+    #[test]
+    fn a_two_byte_code_space_reads_two_bytes_a_code() {
+        let cmap = format!("{}1 begincidrange <0000> <ffff> 0 endcidrange\n", TWO_BYTES);
+        assert_eq!(own_read(&cmap, b"\x00\x41\x01\x05").map(|r| r.len()), Ok(2));
+        assert_eq!(own_page(&cmap, b"BT /F1 10 Tf 72 720 Td <00410105> Tj ET").as_deref(), Some("AB"));
+    }
+
+    // FORK P17, (d): a code's text is its code's by /ToUnicode, which maps
+    // codes, not its CID's: 0x0105, CID 505, is B, not the X the map gives
+    // the code 505.
+    #[test]
+    fn a_codes_text_is_by_its_code_not_its_cid() {
+        let cmap = format!("{}1 begincidrange <0100> <01ff> 500 endcidrange\n", TWO_BYTES);
+        assert_eq!(own_read(&cmap, b"\x01\x05"), letters(&[("B", 700.)]));
+    }
+
+    // FORK P17: a code no cid range maps is CID 0, the format's, its text
+    // still its code's; it ended its string, the rest of it lost.
+    #[test]
+    fn a_code_no_cid_range_maps_is_cid_0() {
+        let cmap = format!("{}1 begincidrange <0100> <01ff> 500 endcidrange\n", TWO_BYTES);
+        assert_eq!(own_read(&cmap, b"\x00\x41\x01\x05"), letters(&[("A", 250.), ("B", 700.)]));
+    }
+
+    // FORK P17: a range whose last code is before its first maps none of
+    // them, and the font reads on.
+    #[test]
+    fn a_cid_range_whose_end_is_before_its_start_maps_no_code() {
+        let cmap = format!("{}2 begincidrange <0105> <0100> 500 <0000> <00ff> 0 endcidrange\n", TWO_BYTES);
+        assert_eq!(own_read(&cmap, b"\x00\x41\x01\x05"), letters(&[("A", 600.), ("B", 250.)]));
+    }
+
+    // FORK P17: a code whose CID, first + (code - lo), would pass a u32 is
+    // refused by its range, and so CID 0, as a code no range maps: not
+    // saturated, which would give every such code one CID no glyph has, nor
+    // wrapped, which gave them CIDs from 0 again. The codes before it keep
+    // their CIDs.
+    #[test]
+    fn a_cid_past_a_u32_is_refused() {
+        let cmap = format!("{}1 begincidrange <0100> <01ff> 4294967295 endcidrange\n", TWO_BYTES);
+        let mut doc = Document::with_version("1.5");
+        let w = vec![4294967295i64.into(), vec![Object::from(321)].into(), 0.into(), vec![Object::from(250)].into()];
+        let id = own_cmap_type0(&mut doc, &cmap, w);
+        assert_eq!(read_in(&doc, id, b"\x01\x00\x01\x05"), letters(&[("", 321.), ("B", 250.)]));
+    }
+
+    // FORK P17: a font whose code space holds no code, its ranges of no
+    // bytes or past four, reads no text, and its page is read.
+    #[test]
+    fn a_code_space_that_holds_no_code_reads_no_text() {
+        let cmap = "2 begincodespacerange <> <> <0000000000> <ffffffffff> endcodespacerange\n1 begincidrange <0000> <ffff> 0 endcidrange\n";
+        assert_eq!(own_read(cmap, b"\x00\x41\x01\x05"), Ok(vec![]));
+        assert_eq!(own_page(cmap, b"BT /F1 10 Tf 72 720 Td <00410105> Tj ET").as_deref(), Some(""));
+    }
+
+    // FORK P17: a code no code space range holds ends its string, as it did:
+    // the format's substitute, by a partial match of its bytes, is not
+    // read. The next string reads.
+    #[test]
+    fn a_code_no_code_space_range_holds_ends_its_string() {
+        let cmap = "1 begincodespacerange <8140> <9ffc> endcodespacerange\n1 begincidrange <8140> <9ffc> 0 endcidrange\n";
+        assert_eq!(own_read(cmap, b"\x81\x40\x41\x81\x40"), letters(&[("C", 250.)]));
+        assert_eq!(own_page(cmap, b"BT /F1 10 Tf 72 720 Td <8140> Tj <41> Tj <8140> Tj ET").as_deref(), Some("CC"));
+    }
+
+    // FORK P17: a block cut short, or empty, keeps what it has, where the
+    // font was lost.
+    #[test]
+    fn a_cmap_whose_block_is_cut_short_reads_what_it_has() {
+        let cmap = format!("{}0 begincidrange endcidrange\n3 begincidrange <0000> <00ff> 0 <0100> <01ff> 500 endcidrange\n", TWO_BYTES);
+        assert_eq!(own_page(&cmap, b"BT /F1 10 Tf 72 720 Td <00410105> Tj ET").as_deref(), Some("AB"));
+    }
+
+    // FORK P17: code space ranges of two widths, as a CMap shaped like
+    // Shift-JIS has, each code read at the width of the range that holds
+    // it, by the format's rule: a byte, then two, each byte in its place's
+    // bounds. 0x81ff is in no range, byte by byte, and ends its string.
+    #[test]
+    fn code_space_ranges_of_two_widths_each_read_their_own() {
+        let cmap = "3 begincodespacerange <00> <80> <8140> <9ffc> <a0> <df> endcodespacerange\n\
+                    3 begincidrange <20> <7e> 1 <8140> <817e> 633 <a1> <df> 327 endcidrange\n";
+        let mut doc = Document::with_version("1.5");
+        let w = vec![34.into(), vec![Object::from(500)].into(), 633.into(), vec![Object::from(1000)].into(), 327.into(), vec![Object::from(400)].into()];
+        let id = own_cmap_type0(&mut doc, cmap, w);
+        assert_eq!(read_in(&doc, id, b"\x41\x81\x40\xa1\x41"), letters(&[("A", 500.), ("C", 1000.), ("\u{ff61}", 400.), ("A", 500.)]));
+        assert_eq!(read_in(&doc, id, b"\x41\x81\xff\x41"), letters(&[("A", 500.)]));
+    }
+
+    // FORK P17: the scans charged as P14 charges them, now that the cid
+    // ranges' is made for a width: a page of characters in a font of many
+    // code space ranges is charged a part for each, four times, and one
+    // for each cid range, the same however wide the ranges.
+    #[test]
+    fn a_page_is_charged_for_the_ranges_of_both_kinds_its_characters_scan() {
+        const CHARS: u64 = 4096;
+        let spaces = |n: usize| format!("{} begincodespacerange {}<0000> <ffff> endcodespacerange\n", n, "<00000000> <00000000> ".repeat(n - 1));
+        let doc = document(|doc| [
+            format!("{}1 begincidrange <0041> <0041> 65 endcidrange\n", spaces(1)),
+            format!("{}1 begincidrange <0041> <0041> 65 endcidrange\n", spaces(1000)),
+            format!("{}1 begincidrange <0000> <ffff> 0 endcidrange\n", spaces(1)),
+        ].iter().map(|cmap| {
+            let content = [&b"BT /F1 12 Tf 72 720 Td <"[..], &b"0041".repeat(CHARS as usize), b"> Tj ET"].concat();
+            (content, f1(own_cmap_type0(doc, cmap, own_w())))
+        }).collect());
+        let mut fonts = FontCache::new(&doc);
+        for n in 1..=3 {
+            assert_eq!(page(&doc, &mut fonts, n, u64::MAX).map(|t| t.len()), Some(CHARS as usize));
+        }
+        let (one, many, wide) = (charged(&doc, &mut fonts, 1), charged(&doc, &mut fonts, 2), charged(&doc, &mut fonts, 3));
+        // Each character's scan, and the one that finds the string's end.
+        assert!((many - one).abs_diff((CHARS + 1) * 4 * 999 / 1024) <= 2, "{} {}", one, many);
+        assert!(wide.abs_diff(one) <= 1, "{} {}", one, wide);
     }
 }
